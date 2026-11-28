@@ -26,11 +26,22 @@ T2/T2b 没能定论，因为那两次的提示词（「绿色卡片填满画面�
 - 首帧生效 → 开头几帧偏向**首帧色**，之后才过渡到提示词描述的内容
 - 首帧无效 → 全程都是**提示词色**，开头也不例外
 
+混用对照（`mixed`）
+------------------
+各自对应一个仅首帧案例，首帧与提示词完全相同，**只多加一张参考图**：
+
+| 变体 | 对应 | 首帧 | 参考图 | 第 0 帧若首帧仍生效 | 若参考图压过首帧 |
+|---|---|---|---|---|---|
+| C | B | 红卡 1 | 绿卡 2（subject） | 红 | 绿 |
+| D | A | 米色空白 | 红卡 1（subject） | 米 | 红 |
+
 用法
 ----
-    python tools/probe/start_frame_probe.py
+    python tools/probe/start_frame_probe.py start_only   # A/B：只带首帧
+    python tools/probe/start_frame_probe.py mixed        # C/D：首帧 + 一张参考图
 
-费用：2 个 5 秒 480p 任务，约 ¥0.5。
+费用：每组 2 个 5 秒 480p 任务，约 ¥0.5。每个变体固定幂等键，
+中途断掉重跑只会复用原任务（T5 已验证同键同 job_id），不会重复扣费。
 """
 
 from __future__ import annotations
@@ -99,20 +110,22 @@ def sample_frames(video: Path, tag: str) -> list[tuple[float, tuple[int, int, in
     return rows
 
 
-def variant(tag: str, start_png: str, prompt: str) -> dict:
-    """跑一个变体：只带首帧，不带 references。"""
+def variant(tag: str, start_png: str, prompt: str, ref_pngs: tuple[str, ...] = ()) -> dict:
+    """跑一个变体：带首帧，可选带 subject 参考图。"""
     print(f"\n=== 变体 {tag} ===")
     print(f"  首帧：{start_png}")
+    print(f"  参考图：{list(ref_pngs) or '无'}")
     print(f"  提示词：{prompt}")
 
+    refs = [{"type": "image", "asset": qp.ref_asset(FIX / p), "role": "subject"} for p in ref_pngs]
     kind = qp.base_kind(
         prompt,
-        references=[],
+        references=refs,
         frames={"start": {"type": "data_uri", "data_uri": qp.data_uri(FIX / start_png)}},
         prompt_optimizer=False,
         generate_audio=False,
     )
-    res, _ = qp.run_job(f"sf_{tag}", kind, tag)
+    res, _ = qp.run_job(f"sf_{tag}", kind, tag, idem=f"probe-sf-{tag}-20261128")
     if res.get("final_state") != "completed":
         print(f"  终态 {res.get('final_state')}，跳过抽帧")
         return res
@@ -132,7 +145,24 @@ def variant(tag: str, start_png: str, prompt: str) -> dict:
     return res
 
 
+# 组名 → [(tag, 首帧, 提示词, 参考图)]
+SETS = {
+    "start_only": [
+        ("a_beige_red_prompt", "start.png", "[Shot 1] A red card marked '1' fills the frame.", ()),
+        ("b_red_beige_prompt", "ref_1.png", "[Shot 1] A green card marked '2' fills the frame.", ()),
+    ],
+    "mixed": [
+        ("c_red_start_green_ref", "ref_1.png", "[Shot 1] A green card marked '2' fills the frame.", ("ref_2.png",)),
+        ("d_beige_start_red_ref", "start.png", "[Shot 1] A red card marked '1' fills the frame.", ("ref_1.png",)),
+    ],
+}
+
+
 def main() -> int:
+    group = sys.argv[1] if len(sys.argv) > 1 else ""
+    if group not in SETS:
+        print(f"用法：python {Path(__file__).name} {{{'|'.join(SETS)}}}（会创建付费任务）")
+        return 1
     print(f"Base URL: {qp.BASE}")
     qp.key()
     print("Key 已从本机配置加载（不回显）。")
@@ -144,22 +174,8 @@ def main() -> int:
     print(f"预检通过：HTTP {pre['status']}\n")
 
     summary = {}
-
-    # 变体 A：米色首帧 + 红色提示词
-    a = variant(
-        "a_beige_red_prompt",
-        "start.png",
-        "[Shot 1] A red card marked '1' fills the frame.",
-    )
-    summary["A"] = a.get("frames")
-
-    # 变体 B：红色首帧 + 绿色提示词
-    b = variant(
-        "b_red_beige_prompt",
-        "ref_1.png",
-        "[Shot 1] A green card marked '2' fills the frame.",
-    )
-    summary["B"] = b.get("frames")
+    for tag, start_png, prompt, ref_pngs in SETS[group]:
+        summary[tag] = variant(tag, start_png, prompt, ref_pngs).get("frames")
 
     print("\n=== 汇总 ===")
     for name, rows in summary.items():
