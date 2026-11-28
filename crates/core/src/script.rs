@@ -511,6 +511,91 @@ pub fn scene_cast(scene: &ScriptScene) -> Vec<(String, &'static str)> {
     out
 }
 
+// ---------------- 视频提示词里的对白 ----------------
+
+/// 视频里不要字幕和任何画面文字。实测压不住：老仓库 3 镜里仍有 2 镜烧了中文字幕，先留着这句。
+const NO_ON_SCREEN_TEXT: &str = "No subtitles, captions, speaker labels, or any other on-screen text.";
+const SOUNDSCAPE_WITH_SPEECH: &str = "Only natural location ambience and physically motivated diegetic action sounds are present. Structured speech appears only in the <d> lines above; no additional speech, voices, narration, singing, humming, or music.";
+const SOUNDSCAPE_SILENT: &str = "Only natural location ambience and physically motivated diegetic action sounds are present. No dialogue, human voice, narration, singing, humming, or music.";
+
+/// 把结构化对白按旧仓库的 H3 语法拼进视频提示词，让视频模型自带的音轨把台词说出来（不另做配音）。
+///
+/// 照旧仓库 `renderStructuredDialogue` / `stripStructuredDialogueFromAction`：
+/// - 台词字节只来自 `dialogues`；`content` 里原样写着的台词先删掉，统一写成
+///   `X (S1) says: <d>[Chinese] …</d>.`。实测用中文「老板开口说：“…”」，模型会把「老板开口说」也念出来。
+/// - 同一说话人同一个 `(Sn)`，旁白共用一个；内心独白和旁白嘴唇不动。
+/// - 末尾写死声音约束和「不要字幕」。
+pub fn video_prompt(content: &str, dialogues: &[Dialogue]) -> String {
+    let clean = |t: &str| t.trim().trim_matches(|c| matches!(c, '“' | '”' | '"' | '「' | '」')).trim().to_string();
+    let spoken: Vec<(&Dialogue, String)> =
+        dialogues.iter().map(|d| (d, clean(&d.text))).filter(|(_, t)| !t.is_empty()).collect();
+
+    // 台词连同前面的冒号一起删：实测留下「高声下令：」，模型会把后面的动作描写当台词念出来
+    let mut body = content.trim().to_string();
+    for (_, text) in &spoken {
+        for colon in ["：", ":", ""] {
+            for (l, r) in [("“", "”"), ("「", "」"), ("\"", "\""), ("", "")] {
+                body = body.replace(&format!("{colon}{l}{text}{r}"), "。");
+            }
+        }
+    }
+    for (from, to) in [("“”", ""), ("「」", ""), ("\"\"", ""), ("。。", "。"), ("。，", "。"), ("，。", "。")] {
+        body = body.replace(from, to);
+    }
+    let body = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !is_dialogue_residue(l, &spoken))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut ids: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    for (d, text) in &spoken {
+        let narration = d.speech_type == "narration";
+        let who = if narration { "__narrator__" } else { d.character.trim() };
+        let who = if who.is_empty() { "角色" } else { who };
+        let n = match ids.iter().position(|w| w == who) {
+            Some(i) => i + 1,
+            None => {
+                ids.push(who.to_string());
+                ids.len()
+            }
+        };
+        lines.push(match d.speech_type.as_str() {
+            "narration" => format!(
+                "Audio-only narration track (S{n}) says: <d>[Chinese] {text}</d>. Visible action continues independently of the audio narration."
+            ),
+            "monologue" => format!(
+                "{who} (S{n}) delivers an internal monologue: <d>[Chinese] {text}</d> while their lips remain completely closed."
+            ),
+            "offscreen_dialogue" => {
+                format!("{who} (S{n}) says in a clearly identified off-screen voice: <d>[Chinese] {text}</d>.")
+            }
+            _ => format!("{who} (S{n}) says: <d>[Chinese] {text}</d>."),
+        });
+    }
+
+    let soundscape = if lines.is_empty() { SOUNDSCAPE_SILENT } else { SOUNDSCAPE_WITH_SPEECH };
+    let mut parts = vec![body];
+    parts.extend(lines);
+    parts.push(format!("{soundscape} {NO_ON_SCREEN_TEXT}"));
+    parts.retain(|p| !p.is_empty());
+    parts.join("\n")
+}
+
+/// 删掉台词后剩下的空壳：`【对白｜王总】`、`王总：` 这类。
+fn is_dialogue_residue(line: &str, spoken: &[(&Dialogue, String)]) -> bool {
+    let line = line.trim_end_matches(['。', '，']);
+    if line.is_empty() || spoken.iter().any(|(d, _)| d.character.trim() == line) {
+        return true;
+    }
+    if line.starts_with('【') && line.ends_with('】') {
+        return true;
+    }
+    (line.ends_with('：') || line.ends_with(':')) && line.chars().count() <= 12
+}
+
 // ---------------- 标准像提示词 ----------------
 
 /// 性别归一：只认「男 / 女」，认不出返回 None（不猜）。
@@ -669,6 +754,59 @@ mod tests {
         assert_eq!(clamp_duration(f64::NAN), 5);
         assert_eq!(clamp_duration(7.5), 8);
         assert_eq!(clamp_duration(100.0), 15);
+    }
+
+    #[test]
+    fn video_prompt_renders_dialogues_in_h3_grammar_once() {
+        let d = |c: &str, t: &str, x: &str| Dialogue { character: c.into(), speech_type: t.into(), text: x.into() };
+        let p = video_prompt(
+            "王总拍桌",
+            &[
+                d("王总", "dialogue", "迟到了！"),
+                d("林小满", "offscreen_dialogue", "“对不起”"),
+                d("林小满", "monologue", "完了"),
+                d("旁白", "narration", "这是她入职第一天"),
+                d("王总", "dialogue", "  "),
+                d("王总", "dialogue", "滚出去"),
+            ],
+        );
+        let lines: Vec<&str> = p.lines().collect();
+        assert_eq!(lines[0], "王总拍桌");
+        assert_eq!(lines[1], "王总 (S1) says: <d>[Chinese] 迟到了！</d>.");
+        assert_eq!(lines[2], "林小满 (S2) says in a clearly identified off-screen voice: <d>[Chinese] 对不起</d>.");
+        assert_eq!(
+            lines[3],
+            "林小满 (S2) delivers an internal monologue: <d>[Chinese] 完了</d> while their lips remain completely closed."
+        );
+        assert!(lines[4].starts_with("Audio-only narration track (S3) says: <d>[Chinese] 这是她入职第一天</d>."));
+        assert_eq!(lines[5], "王总 (S1) says: <d>[Chinese] 滚出去</d>.");
+        assert!(lines[6].contains("no additional speech") && lines[6].ends_with(NO_ON_SCREEN_TEXT), "{}", lines[6]);
+        assert_eq!(lines.len(), 7);
+        // 不能出现会被念出来的中文说明
+        assert!(!p.contains("开口说") && !p.contains("台词按顺序"));
+    }
+
+    #[test]
+    fn video_prompt_moves_inline_quotes_out_of_the_action() {
+        let d = |c: &str, x: &str| Dialogue { character: c.into(), speech_type: "dialogue".into(), text: x.into() };
+        // 正文里原样写着的台词删掉，只在 <d> 里出现一次；删剩的「【对白｜X】」「X：」空壳一起去掉
+        let p = video_prompt(
+            "李小虎抬手，高声下令：“出发！”话音刚落众人呐喊。\n【对白｜魏景龙】虎子，兑现了。\n刘大龙：“明白！”",
+            &[d("李小虎", "出发！"), d("魏景龙", "虎子，兑现了。"), d("刘大龙", "明白！")],
+        );
+        let lines: Vec<&str> = p.lines().collect();
+        // 冒号跟着台词一起删，不留「高声下令：」这种会把后文变成台词的壳
+        assert_eq!(lines[0], "李小虎抬手，高声下令。话音刚落众人呐喊。");
+        assert!(!lines[0].contains('：'));
+        assert_eq!(lines[1], "李小虎 (S1) says: <d>[Chinese] 出发！</d>.");
+        assert_eq!(lines[2], "魏景龙 (S2) says: <d>[Chinese] 虎子，兑现了。</d>.");
+        assert_eq!(lines[3], "刘大龙 (S3) says: <d>[Chinese] 明白！</d>.");
+        assert_eq!(p.matches("出发！").count(), 1);
+        assert_eq!(lines.len(), 5);
+
+        // 没台词：正文 + 「不要人声」约束 + 不要字幕
+        let silent = video_prompt(" 推门 ", &[]);
+        assert_eq!(silent, format!("推门\n{SOUNDSCAPE_SILENT} {NO_ON_SCREEN_TEXT}"));
     }
 
     #[test]

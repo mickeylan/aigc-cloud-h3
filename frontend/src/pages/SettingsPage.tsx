@@ -10,7 +10,7 @@ export default function SettingsPage() {
     qishu_base_url: "",
     qishu_api_key: "",
     video_resolution: "720p",
-    video_generate_audio: false,
+    video_generate_audio: true,
     video_concurrency: 2,
     poll_interval_secs: 3,
     image_quality: "medium",
@@ -162,7 +162,7 @@ export default function SettingsPage() {
                     setForm({ ...form, video_generate_audio: e.target.checked })
                   }
                 />
-                成片自带音轨
+                成片自带音轨（台词靠它说出来）
               </label>
             </div>
           </div>

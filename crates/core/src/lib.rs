@@ -39,7 +39,7 @@ pub fn to_qishu_image_request(
 ///
 /// - `resolution`：`480p` / `720p` / `1080p` / `2k`
 /// - `aspect_ratio`：`16:9` / `9:16` / …（必须与项目画幅一致）
-/// - `generate_audio`：栖枢默认会带音轨；漫剧要自己配音时关掉
+/// - `generate_audio`：栖枢默认会带音轨；不另做配音，台词靠它说出来
 pub fn to_qishu_request(
     prepared: &PreparedVideo,
     resolution: &str,

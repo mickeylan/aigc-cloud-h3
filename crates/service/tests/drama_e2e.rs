@@ -161,6 +161,18 @@ fn end_to_end_script_and_portrait() {
         assert_eq!(scenes[0].image_prompt, "写字楼门口，短发女孩");
         assert_eq!(scenes[1].duration_secs, 6);
         assert!(scenes[1].dialogues_json.contains("迟到了"));
+        // 台词逐字进视频提示词，靠视频自带音轨说出来
+        assert!(scenes[0].prompt_zh.starts_with("林小满推门而入\n"), "{}", scenes[0].prompt_zh);
+        assert!(scenes[0].prompt_zh.contains("No dialogue, human voice"), "{}", scenes[0].prompt_zh);
+        assert!(
+            scenes[1].prompt_zh.starts_with("王总拍桌\n王总 (S1) says: <d>[Chinese] 迟到了！</d>.\n"),
+            "{}",
+            scenes[1].prompt_zh
+        );
+        assert!(scenes[1].prompt_zh.contains("No subtitles"), "{}", scenes[1].prompt_zh);
+        let (req, sent) = worker::build_request(&state, &scenes[1].id).await.unwrap();
+        assert!(sent.contains("王总 (S1) says: <d>[Chinese] 迟到了！</d>."), "{sent}");
+        assert!(req.generate_audio, "默认要带音轨");
         let wang = state.db.find_character_by_name("p1", "王总").await.unwrap().expect("自动建草稿");
         assert_eq!(wang.profile_status, "draft");
         let lin = state.db.find_character_by_name("p1", "林小满").await.unwrap().unwrap();

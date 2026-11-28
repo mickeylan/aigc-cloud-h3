@@ -19,8 +19,8 @@ pub struct Settings {
     /// 默认分辨率档位。
     #[serde(default = "default_resolution")]
     pub video_resolution: String,
-    /// 视频是否自带音轨（漫剧自己配音时要关）。
-    #[serde(default)]
+    /// 视频是否自带音轨。不另做配音，台词靠它说出来，所以默认开。
+    #[serde(default = "default_generate_audio")]
     pub video_generate_audio: bool,
     /// 同时跑几个视频任务。
     #[serde(default = "default_concurrency")]
@@ -43,6 +43,9 @@ pub struct Settings {
 fn default_resolution() -> String {
     "720p".to_string()
 }
+fn default_generate_audio() -> bool {
+    true
+}
 fn default_concurrency() -> i64 {
     2
 }
@@ -62,7 +65,7 @@ impl Default for Settings {
             qishu_base_url: qishu_client::DEFAULT_BASE_URL.to_string(),
             qishu_api_key: String::new(),
             video_resolution: default_resolution(),
-            video_generate_audio: false,
+            video_generate_audio: default_generate_audio(),
             video_concurrency: default_concurrency(),
             poll_interval_secs: default_poll_interval(),
             image_quality: default_image_quality(),

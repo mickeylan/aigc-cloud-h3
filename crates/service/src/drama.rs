@@ -233,7 +233,8 @@ async fn generate_episode(state: &AppState, episode_id: &str) -> Result<(), Stri
         drafts.push(SceneDraft {
             id: new_id(),
             title: s.title.trim().to_string(),
-            prompt_zh: s.content.trim().to_string(),
+            // 台词逐字拼进视频提示词，靠视频自带音轨出声
+            prompt_zh: ms::video_prompt(&s.content, &s.dialogues),
             image_prompt: s.image_prompt.trim().to_string(),
             duration_secs: s.duration_secs(),
             location: s.location.trim().to_string(),
