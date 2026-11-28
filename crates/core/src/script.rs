@@ -539,8 +539,12 @@ pub fn video_prompt(content: &str, dialogues: &[Dialogue]) -> String {
             }
         }
     }
-    for (from, to) in [("“”", ""), ("「」", ""), ("\"\"", ""), ("。。", "。"), ("。，", "。"), ("，。", "。")] {
-        body = body.replace(from, to);
+    // 一对引号里有好几句台词时，逐句删完会剩「：“。”」这种空壳
+    let mut body = strip_empty_quotes(&body);
+    for (from, to) in [("。。", "。"), ("。，", "。"), ("，。", "。")] {
+        while body.contains(from) {
+            body = body.replace(from, to);
+        }
     }
     let body = body
         .lines()
@@ -548,6 +552,7 @@ pub fn video_prompt(content: &str, dialogues: &[Dialogue]) -> String {
         .filter(|l| !is_dialogue_residue(l, &spoken))
         .collect::<Vec<_>>()
         .join("\n");
+    let body = visualise_speech(&body, !spoken.is_empty());
 
     let mut ids: Vec<String> = Vec::new();
     let mut lines = Vec::new();
@@ -582,6 +587,143 @@ pub fn video_prompt(content: &str, dialogues: &[Dialogue]) -> String {
     parts.push(format!("{soundscape} {NO_ON_SCREEN_TEXT}"));
     parts.retain(|p| !p.is_empty());
     parts.join("\n")
+}
+
+/// 把只剩标点的引号对（连同前面的冒号）换成「。」：`应道：“。”说完` → `应道。说完`。
+fn strip_empty_quotes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let close = match chars[i] {
+            '“' => Some('”'),
+            '「' => Some('」'),
+            '"' => Some('"'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            if let Some(len) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner = &chars[i + 1..i + 1 + len];
+                if inner.iter().all(|c| c.is_whitespace() || "。，、！？；…!?,.".contains(*c)) {
+                    while matches!(out.last(), Some('：' | ':' | ' ')) {
+                        out.pop();
+                    }
+                    out.push('。');
+                    i += len + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+const LIPS_MOVING: &str = "唇部自然开合";
+const LIPS_CLOSED: &str = "唇部保持闭合";
+const LIPS_STOP: &str = "唇部停止开合并闭合";
+/// 按出现位置取最靠前的一个；`开口` 排在 `回应` 前面也无妨，取的是位置不是列表顺序。
+const SPEECH_VERBS: &[&str] = &[
+    "下令", "命令", "吩咐", "宣布", "应道", "回应", "回答", "开口", "呐喊", "喊", "喝道", "骂道", "交代", "陈述", "说明",
+    "强调", "询问", "念叨", "嘟囔", "说", "讲", "问",
+];
+
+/// 正文里带「说话」意思的描写换成看得见的嘴部/神情动作，照旧仓库 `visualiseSpeechPerformanceNarration`。
+///
+/// 实测（老仓库 3 镜 v2）：正文里已经没有台词了，模型仍把「高声下令」「语气认真」「没急着开口，只等他把话交代完」
+/// 「说完」所在的整句描写当台词念出来。没有台词的镜头，嘴一律闭着。
+fn visualise_speech(text: &str, has_dialogue: bool) -> String {
+    // 「画外的说话者」是视线方向，不是说话动作
+    const OFFSCREEN: &str = "画外的说话者";
+    const TOKEN: &str = "\u{0}";
+    let mut text = text.replace(OFFSCREEN, TOKEN);
+    for end in ["说完", "讲完", "问完", "回答完", "话音刚落", "话音落下", "对白结束"] {
+        for tail in ["后短暂停顿", "后停顿", "短暂停顿", "停顿", "暂停", "后", ""] {
+            text = text.replace(&format!("{end}{tail}"), &format!("{LIPS_STOP}，"));
+        }
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut clause = String::new();
+    for c in text.chars() {
+        if "，。；！？\n".contains(c) {
+            out.push_str(&visualise_clause(&clause));
+            out.push(c);
+            clause.clear();
+        } else {
+            clause.push(c);
+        }
+    }
+    out.push_str(&visualise_clause(&clause));
+
+    if !has_dialogue {
+        out = out.replace(LIPS_MOVING, LIPS_CLOSED);
+    }
+    let collapse = [
+        (format!("{LIPS_MOVING}，{LIPS_MOVING}"), LIPS_MOVING.to_string()),
+        (format!("{LIPS_CLOSED}，{LIPS_CLOSED}"), LIPS_CLOSED.to_string()),
+        (format!("{LIPS_STOP}，{LIPS_MOVING}"), LIPS_STOP.to_string()),
+        (format!("{LIPS_STOP}，{LIPS_CLOSED}"), LIPS_STOP.to_string()),
+        ("，，".into(), "，".into()),
+        ("，。".into(), "。".into()),
+        ("。。".into(), "。".into()),
+        ("\n，".into(), "\n".into()),
+    ];
+    for (from, to) in &collapse {
+        while out.contains(from.as_str()) {
+            out = out.replace(from.as_str(), to);
+        }
+    }
+    out.replace(TOKEN, OFFSCREEN).trim().trim_start_matches('，').trim_end_matches('，').to_string()
+}
+
+/// 一个分句：`语气…` 换成神情；含说话动词的从动词起换成嘴部动作，前面的主语/神情保留；带否定（没开口、只等他说完）的嘴闭着。
+fn visualise_clause(clause: &str) -> String {
+    if let Some(i) = clause.find("语气").or_else(|| clause.find("语速")) {
+        let mood = &clause[i..];
+        let face = if ["轻松", "温和", "平静", "笑", "柔"].iter().any(|w| mood.contains(w)) {
+            "神情放松"
+        } else {
+            "眉心与目光的紧张感增强"
+        };
+        return join_prefix(&clause[..i], face);
+    }
+    let Some(i) = SPEECH_VERBS.iter().filter_map(|v| speech_verb_at(clause, v)).min() else {
+        return clause.to_string();
+    };
+    let prefix = &clause[..i];
+    if ["没", "不", "未", "只等", "等着"].iter().any(|n| prefix.contains(n)) {
+        return LIPS_CLOSED.to_string();
+    }
+    join_prefix(prefix, LIPS_MOVING)
+}
+
+/// 动词在分句里的字节位置；`问题`、`小说`、`回应声`（是声音不是说话）这类跳过。
+fn speech_verb_at(clause: &str, verb: &str) -> Option<usize> {
+    clause.match_indices(verb).map(|(i, _)| i).find(|&i| {
+        let after = &clause[i..];
+        let upto = &clause[..i + verb.len()];
+        !after[verb.len()..].starts_with('声')
+            && !["问题", "讲台", "讲究", "说明书", "说话声"].iter().any(|w| after.starts_with(w))
+            && !["小说", "传说", "听说", "据说", "疑问", "访问", "学问"].iter().any(|w| upto.ends_with(w))
+    })
+}
+
+/// 去掉动词前的「高声」「地」这类修饰，短主语直接接上（众人唇部自然开合），长的用逗号隔开。
+fn join_prefix(prefix: &str, visual: &str) -> String {
+    let mut p = prefix.trim();
+    while let Some(rest) = ["地", "高声", "低声", "轻声", "大声", "厉声", "齐声", "沉声", "冷声", "柔声", "随即", "然后", "并"]
+        .iter()
+        .find_map(|s| p.strip_suffix(s))
+    {
+        p = rest.trim();
+    }
+    match p.chars().count() {
+        0 => visual.to_string(),
+        1..=4 => format!("{p}{visual}"),
+        _ => format!("{p}，{visual}"),
+    }
 }
 
 /// 删掉台词后剩下的空壳：`【对白｜王总】`、`王总：` 这类。
@@ -795,14 +937,46 @@ mod tests {
             &[d("李小虎", "出发！"), d("魏景龙", "虎子，兑现了。"), d("刘大龙", "明白！")],
         );
         let lines: Vec<&str> = p.lines().collect();
-        // 冒号跟着台词一起删，不留「高声下令：」这种会把后文变成台词的壳
-        assert_eq!(lines[0], "李小虎抬手，高声下令。话音刚落众人呐喊。");
+        // 冒号跟着台词一起删，不留「高声下令：」这种会把后文变成台词的壳；「下令」「话音刚落」「呐喊」换成嘴部动作
+        assert_eq!(lines[0], "李小虎抬手，唇部自然开合。唇部停止开合并闭合，众人唇部自然开合。");
         assert!(!lines[0].contains('：'));
         assert_eq!(lines[1], "李小虎 (S1) says: <d>[Chinese] 出发！</d>.");
         assert_eq!(lines[2], "魏景龙 (S2) says: <d>[Chinese] 虎子，兑现了。</d>.");
         assert_eq!(lines[3], "刘大龙 (S3) says: <d>[Chinese] 明白！</d>.");
         assert_eq!(p.matches("出发！").count(), 1);
         assert_eq!(lines.len(), 5);
+
+        // 一对引号里装了两句台词（老仓库「大憨劝阵」原文）：逐句删完不能剩「：“。”」
+        let p = video_prompt(
+            "随后他侧身靠近，语气认真：“虎哥，前面交给我们就行。你在后面压阵。”\n\
+             李小虎应道：“等你们有兄弟的时候，我就退到后头。”说完，他仍留在原处。",
+            &[d("大憨", "虎哥，前面交给我们就行。"), d("大憨", "你在后面压阵。"), d("李小虎", "等你们有兄弟的时候，"), d("李小虎", "我就退到后头。")],
+        );
+        let lines: Vec<&str> = p.lines().collect();
+        assert_eq!(lines[0], "随后他侧身靠近，眉心与目光的紧张感增强。");
+        assert_eq!(lines[1], "李小虎唇部自然开合。唇部停止开合并闭合，他仍留在原处。");
+        assert!(!lines[0].contains('“') && !lines[1].contains('“'), "{p}");
+        assert_eq!(lines[2], "大憨 (S1) says: <d>[Chinese] 虎哥，前面交给我们就行。</d>.");
+        assert_eq!(lines.len(), 7);
+
+        // 老仓库 3 镜 v2 里被念出来的原文（台词已删）：说话描写全换成看得见的动作，声音描写和视线方向不动
+        let p = video_prompt(
+            "大憨走到李小虎身侧，没急着开口，只等他把话交代完。随后他侧身靠近，语气认真：“虎哥。”\n\
+             李小虎嘴角带着笑意，语气轻松地应道：“好。”说完，他仍留在原处。\n\
+             魏景龙眼眶发红地开口回应。回应声压过街面，他望向画外的说话者，没有问题。",
+            &[d("大憨", "虎哥。"), d("李小虎", "好。")],
+        );
+        let lines: Vec<&str> = p.lines().collect();
+        assert_eq!(lines[0], "大憨走到李小虎身侧，唇部保持闭合。随后他侧身靠近，眉心与目光的紧张感增强。");
+        assert_eq!(lines[1], "李小虎嘴角带着笑意，神情放松。唇部停止开合并闭合，他仍留在原处。");
+        assert_eq!(lines[2], "魏景龙眼眶发红，唇部自然开合。回应声压过街面，他望向画外的说话者，没有问题。");
+        for bad in ["开口", "交代", "语气", "应道", "说完"] {
+            assert!(!lines[..3].concat().contains(bad), "{bad}: {p}");
+        }
+
+        // 没台词的镜头嘴闭着
+        let silent = video_prompt("她低声说了句什么，转身离开。", &[]);
+        assert!(silent.starts_with("她唇部保持闭合，转身离开。\n"), "{silent}");
 
         // 没台词：正文 + 「不要人声」约束 + 不要字幕
         let silent = video_prompt(" 推门 ", &[]);
