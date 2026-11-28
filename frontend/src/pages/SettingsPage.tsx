@@ -14,6 +14,9 @@ export default function SettingsPage() {
     video_concurrency: 2,
     poll_interval_secs: 3,
     image_quality: "medium",
+    text_base_url: "",
+    text_api_key: "",
+    text_model: "",
   });
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -31,6 +34,8 @@ export default function SettingsPage() {
           video_concurrency: s.video_concurrency,
           poll_interval_secs: s.poll_interval_secs,
           image_quality: s.image_quality,
+          text_base_url: s.text_base_url,
+          text_model: s.text_model,
         }));
       })
       .catch((e) => setError(String(e)));
@@ -43,7 +48,7 @@ export default function SettingsPage() {
       const s = await api.saveSettings(form);
       setView(s);
       setMsg("已保存");
-      setForm((f) => ({ ...f, qishu_api_key: "" }));
+      setForm((f) => ({ ...f, qishu_api_key: "", text_api_key: "" }));
     } catch (e) {
       setError(String(e));
     }
@@ -159,6 +164,45 @@ export default function SettingsPage() {
                 />
                 成片自带音轨
               </label>
+            </div>
+          </div>
+
+          <div className="border-t border-ink-600 pt-4">
+            <p className="mb-3 text-sm font-medium text-slate-300">文本模型（创作方案 / 剧本 / 角色档案）</p>
+            <div className="space-y-4">
+              <div>
+                <label className="label">API Key</label>
+                <input
+                  className="field"
+                  type="password"
+                  value={form.text_api_key}
+                  placeholder={view?.text_api_key_masked || "MiniMax Key"}
+                  onChange={(e) => setForm({ ...form, text_api_key: e.target.value })}
+                />
+                <p className="mt-1 text-xs text-slate-500">
+                  只存在本机数据库里。当前：{view?.text_api_key_masked || "未设置"}
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="label">Base URL（OpenAI 兼容）</label>
+                  <input
+                    className="field"
+                    value={form.text_base_url}
+                    placeholder="https://api.minimax.cn/v1"
+                    onChange={(e) => setForm({ ...form, text_base_url: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="label">模型</label>
+                  <input
+                    className="field"
+                    value={form.text_model}
+                    placeholder="MiniMax-M3.1-Flash"
+                    onChange={(e) => setForm({ ...form, text_model: e.target.value })}
+                  />
+                </div>
+              </div>
             </div>
           </div>
 

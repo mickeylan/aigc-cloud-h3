@@ -5,6 +5,7 @@
 
 pub mod merge;
 pub mod prompt;
+pub mod script;
 
 pub use merge::{merge, probe, ClipInfo, MergeError};
 pub use prompt::{

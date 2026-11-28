@@ -112,7 +112,7 @@ cargo build --release -p manju_desktop --features custom-protocol
 ## 测试
 
 ```bash
-# 全量（58 个，含 mock 端到端）——不花钱、不联网
+# 全量（96 个，含 mock 端到端）——不花钱、不联网
 cargo test --workspace
 
 # 真实栖枢视频端到端——会花钱（约 ¥0.25/条）并等 5–10 分钟
@@ -120,7 +120,17 @@ cargo test -p manju_service --test live_e2e -- --ignored --nocapture
 
 # 真实栖枢生图端到端——便宜一些，也要等 2–3 分钟
 cargo test -p manju_service --test live_image_e2e -- --ignored --nocapture
+
+# 真实文本模型（MiniMax）剧本链路——按 token 计费，不调栖枢
+# Key 读 MINIMAX_API_KEY（环境变量或 .local/keys.env）
+cargo test -p manju_service --test live_drama_e2e -- --ignored --nocapture
+
+# 真实栖枢角色标准像——不调文本模型，约 3 分钟
+cargo test -p manju_service --test live_portrait_e2e -- --ignored --nocapture
 ```
+
+`live_drama_e2e` 实测 1 集 30 秒：方案约 110 秒、剧本约 130 秒、档案约 90 秒，全程约 5.5 分钟。
+`live_portrait_e2e` 实测 164 秒出一张 768x1344 标准像，图存到 `.local/live_portrait.png`。
 
 `live_e2e` 会：
 
@@ -153,6 +163,14 @@ cargo test -p manju_service --test live_image_e2e -- --ignored --nocapture
 6. **生成视频**：5–10 分钟。完成后可以「选定」某条候选。
 7. 每镜都选定后，回到项目页「合并成片」。
 
+**用剧本链路自动出分镜**（可选，需要在设置页填文本模型 Key）：
+
+1. 进项目 →「创作 · 角色」标签 → 填故事创意 / 集数（1–20）/ 每集秒数 →「生成创作方案」。
+   方案 JSON 可以直接改；方案里的角色会自动建成草稿。
+2. 每集点「生成本集剧本」：分镜整集写进「分镜」标签。**重新生成会删掉该集旧分镜及其视频/画面/参考图**，会先弹确认。
+3. 角色：「AI 生成档案」→ 人工改 →「保存并审核通过」→「生成标准像」（栖枢，768x1344，计费）→「选定」。
+   选定后标准像自动作为「角色」参考图挂到该角色**出镜**的每一镜，排第一位；只发声、被提及的镜不挂。
+
 ---
 
 ## 数据目录
@@ -164,9 +182,11 @@ cargo test -p manju_service --test live_image_e2e -- --ignored --nocapture
 ## 本轮范围
 
 **做**：项目 → 分镜 → 参考图编号（`<Picture N>`）→ 提示词拼装 → 栖枢视频 → 多候选 → 选定 → 合并成片；
-外加**分镜画面（生图）**：中文提示词 → 栖枢文生图 → 缩略图 → 「选它」/「作参考图」喂给视频。
+外加**分镜画面（生图）**：中文提示词 → 栖枢文生图 → 缩略图 → 「选它」/「作参考图」喂给视频；
+以及**剧本链路 + 角色标准像**（M8）：创作方案 → 分集剧本 → 分镜，角色档案 → 标准像 → 自动挂参考图。
+真实 MiniMax 与真实栖枢标准像均已端到端跑通。
 
-**不做**（后续阶段）：创作方案 / 剧本 / 角色标准像 / 配音 / 字幕 / 一键全片。
+**不做**（后续阶段）：配音 / 字幕 / 一键全片。
 配音要另接 TTS 提供方（栖枢只有视频和图片）。
 
 ---

@@ -31,6 +31,13 @@ pub struct Settings {
     /// 生图画质档位（栖枢收 auto/low/medium/high/standard/hd）。
     #[serde(default = "default_image_quality")]
     pub image_quality: String,
+    /// 文本模型（OpenAI 兼容 `/chat/completions`）Base URL。空表示 MiniMax 默认值。
+    #[serde(default)]
+    pub text_base_url: String,
+    #[serde(default)]
+    pub text_api_key: String,
+    #[serde(default = "default_text_model")]
+    pub text_model: String,
 }
 
 fn default_resolution() -> String {
@@ -45,6 +52,9 @@ fn default_poll_interval() -> i64 {
 fn default_image_quality() -> String {
     "medium".to_string()
 }
+fn default_text_model() -> String {
+    chat_client::DEFAULT_MODEL.to_string()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -56,6 +66,9 @@ impl Default for Settings {
             video_concurrency: default_concurrency(),
             poll_interval_secs: default_poll_interval(),
             image_quality: default_image_quality(),
+            text_base_url: chat_client::DEFAULT_BASE_URL.to_string(),
+            text_api_key: String::new(),
+            text_model: default_text_model(),
         }
     }
 }
@@ -63,12 +76,21 @@ impl Default for Settings {
 impl Settings {
     /// Key 的遮蔽形式，给前端显示用。
     pub fn masked_key(&self) -> String {
-        let key = self.qishu_api_key.trim();
-        if key.len() < 12 {
-            return if key.is_empty() { String::new() } else { "****".to_string() };
-        }
-        format!("{}****{}", &key[..4], &key[key.len() - 4..])
+        mask(&self.qishu_api_key)
     }
+
+    /// 文本模型 Key 的遮蔽形式。
+    pub fn masked_text_key(&self) -> String {
+        mask(&self.text_api_key)
+    }
+}
+
+fn mask(key: &str) -> String {
+    let key = key.trim();
+    if key.len() < 12 || !key.is_ascii() {
+        return if key.is_empty() { String::new() } else { "****".to_string() };
+    }
+    format!("{}****{}", &key[..4], &key[key.len() - 4..])
 }
 
 /// 应用共享状态。
@@ -129,6 +151,19 @@ impl AppState {
         if let Ok(Some(v)) = db.get_setting("image_quality").await {
             if !v.trim().is_empty() {
                 s.image_quality = v;
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("text_base_url").await {
+            if !v.trim().is_empty() {
+                s.text_base_url = v;
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("text_api_key").await {
+            s.text_api_key = v;
+        }
+        if let Ok(Some(v)) = db.get_setting("text_model").await {
+            if !v.trim().is_empty() {
+                s.text_model = v;
             }
         }
         s

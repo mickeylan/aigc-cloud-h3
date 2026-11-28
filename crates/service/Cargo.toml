@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+chat_client.workspace = true
 chrono.workspace = true
 manju_core.workspace = true
 qishu_client.workspace = true

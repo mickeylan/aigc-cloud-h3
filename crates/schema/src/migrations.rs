@@ -1,4 +1,9 @@
 //! 建表语句。SQLite，客户端本地单文件。
+//!
+//! 两段：
+//! - [`MIGRATIONS`]：v1/v2，每次启动全量重跑，靠 `IF NOT EXISTS` 幂等。
+//! - [`VERSIONED_MIGRATIONS`]：v3 起，含 `ALTER TABLE ADD COLUMN`（重跑会报错），
+//!   按 `PRAGMA user_version` 只跑一次。老库 `user_version = 0`，首次启动补上。
 
 pub const MIGRATIONS: &[&str] = &[
     // v1
@@ -104,4 +109,95 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS idx_images_scene ON scene_images(scene_id, created_at);
     "#,
+];
+
+/// 版本化迁移：`(目标 user_version, 语句)`，按版本号升序。
+pub const VERSIONED_MIGRATIONS: &[(i64, &str)] = &[
+    // v3：剧本 + 角色标准像
+    (
+        3,
+        r#"
+    CREATE TABLE IF NOT EXISTS project_plans (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        input_json TEXT NOT NULL DEFAULT '{}',
+        plan_json  TEXT NOT NULL DEFAULT '',
+        status     TEXT NOT NULL DEFAULT 'empty',
+        error      TEXT,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS episodes (
+        id              TEXT PRIMARY KEY,
+        project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        n               INTEGER NOT NULL,
+        title           TEXT NOT NULL DEFAULT '',
+        brief           TEXT NOT NULL DEFAULT '',
+        hook            TEXT NOT NULL DEFAULT '',
+        target_duration INTEGER NOT NULL DEFAULT 180,
+        target_scenes   INTEGER NOT NULL DEFAULT 25,
+        script_text     TEXT NOT NULL DEFAULT '',
+        visual_bible    TEXT NOT NULL DEFAULT '',
+        status          TEXT NOT NULL DEFAULT 'empty',
+        error           TEXT,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        UNIQUE (project_id, n)
+    );
+    CREATE TABLE IF NOT EXISTS characters (
+        id                TEXT PRIMARY KEY,
+        project_id        TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name              TEXT NOT NULL,
+        role              TEXT NOT NULL DEFAULT '',
+        gender            TEXT NOT NULL DEFAULT '',
+        appearance        TEXT NOT NULL DEFAULT '',
+        personality       TEXT NOT NULL DEFAULT '',
+        background        TEXT NOT NULL DEFAULT '',
+        relationships     TEXT NOT NULL DEFAULT '',
+        emotions          TEXT NOT NULL DEFAULT '',
+        habits            TEXT NOT NULL DEFAULT '',
+        wardrobe_detail   TEXT NOT NULL DEFAULT '',
+        lighting_mood     TEXT NOT NULL DEFAULT '',
+        color_palette     TEXT NOT NULL DEFAULT '',
+        reference_prompt  TEXT NOT NULL DEFAULT '',
+        profile_status    TEXT NOT NULL DEFAULT 'draft',
+        selected_image_id TEXT,
+        status            TEXT NOT NULL DEFAULT 'idle',
+        error             TEXT,
+        created_at        TEXT NOT NULL,
+        updated_at        TEXT NOT NULL,
+        UNIQUE (project_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS character_images (
+        id              TEXT PRIMARY KEY,
+        character_id    TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+        provider        TEXT NOT NULL DEFAULT 'qishu',
+        provider_job_id TEXT,
+        image_url       TEXT,
+        file_path       TEXT,
+        status          TEXT NOT NULL DEFAULT 'pending',
+        error           TEXT,
+        prompt_sent     TEXT,
+        size            TEXT,
+        quality         TEXT,
+        width           INTEGER,
+        height          INTEGER,
+        selected        INTEGER NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_char_images ON character_images(character_id, created_at);
+    CREATE TABLE IF NOT EXISTS scene_characters (
+        scene_id     TEXT NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+        character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+        kind         TEXT NOT NULL,
+        ord          INTEGER NOT NULL,
+        PRIMARY KEY (scene_id, character_id, kind)
+    );
+    CREATE INDEX IF NOT EXISTS idx_scene_chars_char ON scene_characters(character_id);
+    ALTER TABLE scenes ADD COLUMN image_prompt TEXT NOT NULL DEFAULT '';
+    ALTER TABLE scenes ADD COLUMN location TEXT NOT NULL DEFAULT '';
+    ALTER TABLE scenes ADD COLUMN props_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE scenes ADD COLUMN dialogues_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE scene_references ADD COLUMN character_id TEXT REFERENCES characters(id) ON DELETE CASCADE;
+    "#,
+    ),
 ];

@@ -130,6 +130,31 @@ pub async fn tick(state: &AppState, sink: Option<&dyn EventSink>) -> Vec<String>
         }
     }
 
+    // 角色标准像：同一套流程，提示词和尺寸在建记录时就定了
+    let portraits = match state.db.list_active_character_images().await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("读标准像列表失败：{e}");
+            Vec::new()
+        }
+    };
+    for image in portraits {
+        match tick_portrait(state, &client, &image).await {
+            Ok(Some(msg)) => actions.push(msg),
+            Ok(None) => {}
+            Err(e) => {
+                actions.push(format!("标准像处理失败：{e}"));
+                let _ = state.db.fail_character_image(&image.id, &e, &now_iso()).await;
+            }
+        }
+        if let Some(sink) = sink {
+            sink.emit(
+                EVENT_TASK_UPDATE,
+                serde_json::json!({ "character_id": image.character_id }),
+            );
+        }
+    }
+
     actions
 }
 
@@ -178,6 +203,94 @@ async fn tick_image(
         }
         _ => Ok(None),
     }
+}
+
+/// 推进一张角色标准像。返回 `Ok(None)` 表示还在跑。
+async fn tick_portrait(
+    state: &AppState,
+    client: &QishuClient,
+    image: &schema::models::CharacterImage,
+) -> Result<Option<String>, String> {
+    let Some(job_id) = image.provider_job_id.clone() else {
+        let request = qishu_client::ImageRequest {
+            model: qishu_client::IMAGE_MODEL.to_string(),
+            prompt: image.prompt_sent.clone().unwrap_or_default(),
+            size: image.size.clone().unwrap_or_else(|| manju_core::script::PORTRAIT_SIZE.to_string()),
+            quality: image.quality.clone().unwrap_or_else(|| "medium".to_string()),
+            seed: None,
+        };
+        if request.prompt.trim().is_empty() {
+            return Err("标准像提示词为空".into());
+        }
+        let submission = client
+            .submit_image(&request, Some(&image.id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let job_id = submission
+            .job_id()
+            .ok_or_else(|| "栖枢没有返回任务 id".to_string())?
+            .to_string();
+        state
+            .db
+            .update_character_image_job(&image.id, &job_id, submission.image_url(), &now_iso())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(format!("标准像已提交 {job_id}")));
+    };
+
+    let job = client.poll(&job_id).await.map_err(|e| e.to_string())?;
+    match job.state() {
+        JobState::Completed => {
+            let url = image
+                .image_url
+                .clone()
+                .or_else(|| job.output_url().map(|s| s.to_string()))
+                .ok_or_else(|| format!("任务 {job_id} 完成但没有图片地址"))?;
+            let c = state.db.get_character(&image.character_id).await.map_err(|e| e.to_string())?;
+            let path: PathBuf = state
+                .data_dir
+                .join("projects")
+                .join(&c.project_id)
+                .join("characters")
+                .join(format!("{}.png", image.id));
+            // 409（还没好）不判死：下一轮再试
+            if let Err(e) = client.download_image(&url, &path).await {
+                if matches!(e, qishu_client::QishuError::ImageNotReady) {
+                    return Ok(None);
+                }
+                return Err(e.to_string());
+            }
+            let (w, h) = image_size(&path);
+            state
+                .db
+                .complete_character_image(&image.id, &path.to_string_lossy(), w, h, &now_iso())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Some(format!("标准像已落盘 {}", path.display())))
+        }
+        JobState::Failed => Err("云端生成失败".into()),
+        JobState::Cancelled => {
+            let _ = state.db.cancel_character_image(&image.id, &now_iso()).await;
+            Ok(Some(format!("标准像任务 {job_id} 已取消")))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 取消一张标准像对应的云端任务。
+pub async fn cancel_portrait(state: &AppState, image_id: &str) -> Result<(), String> {
+    let image = state.db.get_character_image(image_id).await.map_err(|e| e.to_string())?;
+    if let Some(job_id) = image.provider_job_id {
+        let settings = state.settings_snapshot().await;
+        if let Ok(client) = QishuClient::new(&settings.qishu_base_url, &settings.qishu_api_key) {
+            let _ = client.cancel(&job_id).await;
+        }
+    }
+    state
+        .db
+        .cancel_character_image(image_id, &now_iso())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 组装一个分镜的栖枢请求（不提交）。
@@ -326,7 +439,11 @@ pub async fn build_image_request(
         .map_err(|e| e.to_string())?;
     let settings = state.settings_snapshot().await;
 
-    let mut prompt = scene.prompt_zh.trim().to_string();
+    // 剧本产出的静态画面提示词优先；视频提示词描述的是动作，给文生图次之
+    let mut prompt = scene.image_prompt.trim().to_string();
+    if prompt.is_empty() {
+        prompt = scene.prompt_zh.trim().to_string();
+    }
     if prompt.is_empty() {
         prompt = scene.prompt_en.trim().to_string();
     }

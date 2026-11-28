@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, fileSrc, type Scene, type SceneImage, type SceneReference, type VideoCandidate } from "../api";
+import {
+  api,
+  fileSrc,
+  type Character,
+  type Scene,
+  type SceneCharacter,
+  type SceneImage,
+  type SceneReference,
+  type VideoCandidate,
+} from "../api";
+import DramaPage from "./DramaPage";
 
 const ROLES: { value: string; label: string; hint: string }[] = [
   { value: "subject", label: "角色", hint: "角色标准像，提示词里用 <Subject N> 指代" },
   { value: "scene", label: "场景", hint: "环境参考图" },
   { value: "style", label: "画风", hint: "画风参考图" },
-  { value: "start_frame", label: "首帧", hint: "上一镜尾帧。栖枢会收成 start_frame，但实测不保证约束第一帧" },
+  { value: "start_frame", label: "首帧", hint: "上一镜尾帧。只带首帧时约束第 0 帧；同时带角色/场景/画风参考图时第 0 帧改跟参考图走（2026-11-28 复测），只能尽力而为" },
 ];
 
 const STATUS_LABEL: Record<string, string> = {
@@ -28,6 +38,7 @@ export default function ProjectPage({ projectId }: { projectId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [merged, setMerged] = useState<string | null>(null);
+  const [tab, setTab] = useState<"drama" | "scenes">("scenes");
 
   const reload = useCallback(async () => {
     try {
@@ -77,8 +88,41 @@ export default function ProjectPage({ projectId }: { projectId: string }) {
     }
   };
 
+  const sceneCountByEpisode: Record<number, number> = {};
+  for (const s of scenes) sceneCountByEpisode[s.episode] = (sceneCountByEpisode[s.episode] ?? 0) + 1;
+
+  const tabs = (
+    <div className="flex gap-1 border-b border-ink-600 bg-ink-800 px-3 py-1.5 text-sm">
+      {([
+        ["drama", "创作 · 角色"],
+        ["scenes", "分镜"],
+      ] as const).map(([k, label]) => (
+        <button
+          key={k}
+          className={`rounded px-3 py-1 ${tab === k ? "bg-ink-600 text-slate-100" : "text-slate-400 hover:text-slate-200"}`}
+          onClick={() => setTab(k)}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (tab === "drama") {
+    return (
+      <div className="flex h-full flex-col">
+        {tabs}
+        <div className="min-h-0 flex-1">
+          <DramaPage projectId={projectId} sceneCountByEpisode={sceneCountByEpisode} onScenesChanged={reload} />
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex h-full">
+    <div className="flex h-full flex-col">
+    {tabs}
+    <div className="flex min-h-0 flex-1">
       {/* 左：分镜列表 */}
       <aside className="flex w-64 shrink-0 flex-col border-r border-ink-600 bg-ink-800">
         <div className="flex items-center justify-between border-b border-ink-600 px-3 py-2">
@@ -102,7 +146,10 @@ export default function ProjectPage({ projectId }: { projectId: string }) {
               }`}
             >
               <div className="flex items-center gap-2">
-                <span className="truncate">{s.title || "未命名"}</span>
+                <span className="truncate">
+                  <span className="text-slate-500">{s.episode}-{s.ord + 1} </span>
+                  {s.title || "未命名"}
+                </span>
                 <span
                   className={`ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
                     s.status === "ready"
@@ -154,8 +201,92 @@ export default function ProjectPage({ projectId }: { projectId: string }) {
           </div>
         )}
         {!active && <div className="p-6 text-sm text-slate-400">左边选一个分镜。</div>}
+        {active && <SceneScriptInfo scene={active} />}
         {active && <SceneDetail scene={active} onChanged={reload} onError={setError} onNotice={setNotice} />}
       </section>
+    </div>
+    </div>
+  );
+}
+
+interface DialogueLine {
+  character: string;
+  speech_type: string;
+  text: string;
+}
+
+const CAST_KIND: Record<string, string> = { visible: "出镜", voice: "只发声", mentioned: "被提及" };
+
+/** 剧本产出的只读信息：出场角色、画面提示词、地点道具、对白。手建的分镜没有这些，不显示。 */
+function SceneScriptInfo({ scene }: { scene: Scene }) {
+  const [cast, setCast] = useState<SceneCharacter[]>([]);
+  const [names, setNames] = useState<Record<string, Character>>({});
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const [c, d] = await Promise.all([api.listSceneCharacters(scene.id), api.getDrama(scene.project_id)]);
+        if (!alive) return;
+        setCast(c);
+        setNames(Object.fromEntries(d.characters.map((x) => [x.id, x])));
+      } catch {
+        /* 只读信息，读不到就不显示 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [scene.id, scene.project_id]);
+
+  let dialogues: DialogueLine[] = [];
+  let props: string[] = [];
+  try {
+    dialogues = JSON.parse(scene.dialogues_json || "[]");
+    props = JSON.parse(scene.props_json || "[]");
+  } catch {
+    /* 破损就当没有 */
+  }
+  if (!scene.image_prompt && cast.length === 0 && dialogues.length === 0 && !scene.location) return null;
+
+  return (
+    <div className="card m-4 mb-0 space-y-2 text-xs text-slate-300">
+      <div className="text-sm font-medium text-slate-200">剧本信息（只读）</div>
+      {cast.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {cast.map((c) => {
+            const ch = names[c.character_id];
+            return (
+              <span key={c.character_id + c.kind} className="rounded bg-ink-700 px-1.5 py-0.5">
+                {ch?.name ?? "？"} · {CAST_KIND[c.kind] ?? c.kind}
+                {c.kind === "visible" && (ch?.selected_image_id ? " · 已挂标准像" : " · 无标准像")}
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {(scene.location || props.length > 0) && (
+        <div className="text-slate-400">
+          {scene.location && <>地点：{scene.location}　</>}
+          {props.length > 0 && <>道具：{props.join("、")}</>}
+        </div>
+      )}
+      {scene.image_prompt && (
+        <div>
+          <span className="text-slate-500">画面提示词（生图优先用）：</span>
+          {scene.image_prompt}
+        </div>
+      )}
+      {dialogues.length > 0 && (
+        <div className="space-y-0.5">
+          {dialogues.map((d, i) => (
+            <div key={i}>
+              <span className="text-slate-500">{d.character}：</span>
+              {d.text}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

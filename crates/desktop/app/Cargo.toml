@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64.workspace = true
+chat_client.workspace = true
 chrono.workspace = true
 manju_core.workspace = true
 manju_service.workspace = true

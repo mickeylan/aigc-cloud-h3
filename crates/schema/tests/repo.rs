@@ -189,3 +189,244 @@ async fn deleting_scene_cascades_images() {
     db.delete_scene("s1").await.unwrap();
     assert!(db.list_images("s1").await.unwrap().is_empty());
 }
+
+// ---------------- M8：剧本 + 角色 ----------------
+
+use schema::models::{Character, SceneDraft};
+
+fn character(id: &str, name: &str) -> Character {
+    Character {
+        id: id.into(),
+        project_id: "p1".into(),
+        name: name.into(),
+        gender: "女性".into(),
+        appearance: "22岁青年女性，黑色齐肩短发".into(),
+        ..Default::default()
+    }
+}
+
+fn draft(id: &str, title: &str, cast: &[(&str, &str)]) -> SceneDraft {
+    SceneDraft {
+        id: id.into(),
+        title: title.into(),
+        prompt_zh: format!("{title} 的视频提示词"),
+        image_prompt: format!("{title} 的画面提示词"),
+        duration_secs: 6,
+        location: "天台".into(),
+        props_json: "[\"信物\"]".into(),
+        dialogues_json: "[]".into(),
+        cast: cast.iter().map(|(c, k)| (c.to_string(), k.to_string())).collect(),
+    }
+}
+
+#[tokio::test]
+async fn old_v2_database_is_upgraded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manju.db");
+
+    // 造一个只有 v1/v2 表、user_version = 0 的老库，里面已有一镜
+    {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        let opts = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+        for sql in schema::migrations::MIGRATIONS {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO projects (id, title, aspect_ratio, created_at, updated_at) VALUES ('p1','老项目','9:16','t','t')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO scenes (id, project_id, episode, ord, title, prompt_zh, created_at, updated_at) VALUES ('s1','p1',1,0,'老镜','老提示词','t','t')")
+            .execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    let db = Db::open(&path).await.unwrap();
+    assert_eq!(db.schema_version().await.unwrap(), 3);
+    let scene = db.get_scene("s1").await.unwrap();
+    assert_eq!(scene.prompt_zh, "老提示词");
+    assert_eq!(scene.image_prompt, "");
+    assert_eq!(scene.props_json, "[]");
+    drop(db);
+
+    // 再开一次：ALTER TABLE 不能重跑，否则会报 duplicate column
+    let db = Db::open(&path).await.unwrap();
+    assert_eq!(db.schema_version().await.unwrap(), 3);
+    assert_eq!(db.list_scenes("p1").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn plan_and_episodes_upsert() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "9:16", &now()).await.unwrap();
+    assert!(db.get_plan("p1").await.unwrap().is_none());
+
+    db.set_plan_input("p1", r#"{"idea":"x"}"#, &now()).await.unwrap();
+    db.set_plan_status("p1", "generating", None, &now()).await.unwrap();
+    let plan = db.get_plan("p1").await.unwrap().unwrap();
+    assert_eq!(plan.status, "generating");
+    assert_eq!(plan.input_json, r#"{"idea":"x"}"#);
+
+    db.set_plan_json("p1", r#"{"title":"剧"}"#, &now()).await.unwrap();
+    let plan = db.get_plan("p1").await.unwrap().unwrap();
+    assert_eq!(plan.status, "ready");
+    assert_eq!(plan.input_json, r#"{"idea":"x"}"#, "写方案不能冲掉选题输入");
+
+    let e1 = db.upsert_episode("e1", "p1", 1, "第一集", "开场", "悬念钩", 60, 10, &now()).await.unwrap();
+    // 同一集再写一次：id 保持不变
+    let e1b = db.upsert_episode("e1-new", "p1", 1, "第一集改", "开场", "反转钩", 60, 10, &now()).await.unwrap();
+    assert_eq!(e1, e1b);
+    db.upsert_episode("e2", "p1", 2, "第二集", "", "", 60, 10, &now()).await.unwrap();
+    db.delete_episodes_after("p1", 1).await.unwrap();
+    let eps = db.list_episodes("p1").await.unwrap();
+    assert_eq!(eps.len(), 1);
+    assert_eq!(eps[0].title, "第一集改");
+}
+
+#[tokio::test]
+async fn interrupted_generations_are_failed_on_restart() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "9:16", &now()).await.unwrap();
+    db.set_plan_status("p1", "generating", None, &now()).await.unwrap();
+    db.upsert_episode("e1", "p1", 1, "一", "", "", 60, 10, &now()).await.unwrap();
+    db.set_episode_status("e1", "generating", None, &now()).await.unwrap();
+    db.create_character(&character("c1", "林小满"), &now()).await.unwrap();
+    db.set_character_status("c1", "generating", None, &now()).await.unwrap();
+
+    db.fail_interrupted_generations(&now()).await.unwrap();
+    assert_eq!(db.get_plan("p1").await.unwrap().unwrap().status, "failed");
+    assert_eq!(db.get_episode("e1").await.unwrap().status, "failed");
+    let c = db.get_character("c1").await.unwrap();
+    assert_eq!(c.status, "failed");
+    assert!(c.error.unwrap().contains("重启"));
+}
+
+#[tokio::test]
+async fn replace_episode_scenes_only_touches_that_episode() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "9:16", &now()).await.unwrap();
+    db.create_character(&character("c1", "林小满"), &now()).await.unwrap();
+    db.create_scene("old1", "p1", 1, 0, "旧镜", "旧", 5, &now()).await.unwrap();
+    db.create_candidate("cand", "old1", "qishu", None, "p", &now()).await.unwrap();
+    db.create_scene("ep2", "p1", 2, 0, "第二集", "别动我", 5, &now()).await.unwrap();
+    let e1 = db.upsert_episode("e1", "p1", 1, "一", "", "", 60, 10, &now()).await.unwrap();
+
+    db.replace_episode_scenes(
+        &e1,
+        "【动作】她推门",
+        "画风：赛璐璐",
+        &[draft("n1", "镜一", &[("c1", "visible")]), draft("n2", "镜二", &[("c1", "voice")])],
+        &now(),
+    )
+    .await
+    .unwrap();
+
+    let scenes = db.list_scenes("p1").await.unwrap();
+    let ids: Vec<_> = scenes.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["n1", "n2", "ep2"]);
+    assert_eq!(scenes[0].image_prompt, "镜一 的画面提示词");
+    assert_eq!(scenes[0].location, "天台");
+    assert_eq!(scenes[1].ord, 1);
+    assert!(db.list_candidates("old1").await.unwrap().is_empty(), "旧镜的候选随级联删除");
+    let ep = db.get_episode(&e1).await.unwrap();
+    assert_eq!(ep.status, "ready");
+    assert_eq!(ep.script_text, "【动作】她推门");
+    assert_eq!(db.list_scene_characters("n2").await.unwrap()[0].kind, "voice");
+}
+
+#[tokio::test]
+async fn character_images_select_writes_back() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "9:16", &now()).await.unwrap();
+    db.create_character(&character("c1", "林小满"), &now()).await.unwrap();
+    // 同项目重名不行
+    assert!(db.create_character(&character("c2", "林小满"), &now()).await.is_err());
+    // 空名不行
+    assert!(db.create_character(&character("c3", "  "), &now()).await.is_err());
+
+    db.create_character_image("i1", "c1", "qishu", "单人正面", "768x1344", "low", &now()).await.unwrap();
+    db.create_character_image("i2", "c1", "qishu", "单人正面", "768x1344", "low", &now()).await.unwrap();
+    assert_eq!(db.list_active_character_images().await.unwrap().len(), 2);
+    db.update_character_image_job("i1", "job_1", Some("https://x"), &now()).await.unwrap();
+    db.complete_character_image("i1", "C:/c1.png", 768, 1344, &now()).await.unwrap();
+    db.fail_character_image("i2", "坏了", &now()).await.unwrap();
+    assert!(db.list_active_character_images().await.unwrap().is_empty());
+
+    db.select_character_image("i1", &now()).await.unwrap();
+    let c = db.get_character("c1").await.unwrap();
+    assert_eq!(c.selected_image_id.as_deref(), Some("i1"));
+    let imgs = db.list_character_images("c1").await.unwrap();
+    assert_eq!(imgs.iter().filter(|i| i.selected == 1).count(), 1);
+}
+
+#[tokio::test]
+async fn approved_flag_only_accepts_known_value() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "9:16", &now()).await.unwrap();
+    let mut c = db.create_character(&character("c1", "林小满"), &now()).await.unwrap();
+    assert_eq!(c.profile_status, "draft");
+    assert_eq!(c.appearance, "22岁青年女性，黑色齐肩短发");
+    c.profile_status = "APPROVED!!".into();
+    db.update_character_profile(&c, &now()).await.unwrap();
+    assert_eq!(db.get_character("c1").await.unwrap().profile_status, "draft");
+    c.profile_status = "approved".into();
+    db.update_character_profile(&c, &now()).await.unwrap();
+    assert_eq!(db.get_character("c1").await.unwrap().profile_status, "approved");
+}
+
+#[tokio::test]
+async fn portrait_sync_puts_visible_characters_first() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "9:16", &now()).await.unwrap();
+    db.create_character(&character("a", "阿甲"), &now()).await.unwrap();
+    db.create_character(&character("b", "阿乙"), &now()).await.unwrap();
+    let e1 = db.upsert_episode("e1", "p1", 1, "一", "", "", 60, 10, &now()).await.unwrap();
+    db.replace_episode_scenes(
+        &e1,
+        "",
+        "",
+        &[
+            // 镜一：乙先出场、甲后出场
+            draft("s1", "镜一", &[("b", "visible"), ("a", "visible")]),
+            // 镜二：甲只发声，不可见
+            draft("s2", "镜二", &[("a", "voice")]),
+        ],
+        &now(),
+    )
+    .await
+    .unwrap();
+    // 镜一先有一张手动场景图
+    db.add_reference("manual", "s1", "scene", "C:/bg.png", "天台", &now()).await.unwrap();
+
+    let affected = db.sync_character_references("a", Some("C:/a.png"), "阿甲 标准像", &now()).await.unwrap();
+    assert_eq!(affected, vec!["s1".to_string()], "只挂可见镜，发声镜不挂");
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["阿甲 标准像", "天台"]);
+    assert_eq!(refs[0].role, "subject");
+    assert_eq!(refs[0].character_id.as_deref(), Some("a"));
+    assert!(db.list_references("s2").await.unwrap().is_empty());
+
+    // 乙也选了标准像：乙在镜一里先出场，所以排到甲前面
+    db.sync_character_references("b", Some("C:/b.png"), "阿乙 标准像", &now()).await.unwrap();
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(
+        refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["阿乙 标准像", "阿甲 标准像", "天台"]
+    );
+    assert_eq!(refs.iter().map(|r| r.ord).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+    // 甲换了一张：不重复挂，路径更新
+    db.sync_character_references("a", Some("C:/a2.png"), "阿甲 标准像", &now()).await.unwrap();
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.len(), 3);
+    assert_eq!(refs[1].file_path, "C:/a2.png");
+
+    // 撤掉甲（file_path = None）：只删甲的自动图，手动图和乙不动
+    db.sync_character_references("a", None, "", &now()).await.unwrap();
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["阿乙 标准像", "天台"]);
+    assert_eq!(refs.iter().map(|r| r.ord).collect::<Vec<_>>(), vec![0, 1]);
+
+    // 删角色：它的自动参考图随级联删除
+    db.delete_character("b").await.unwrap();
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["天台"]);
+}

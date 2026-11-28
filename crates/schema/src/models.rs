@@ -171,6 +171,14 @@ pub struct Scene {
     pub selected_candidate_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 静态画面提示词（剧本产出）。非空时生图优先用它。
+    pub image_prompt: String,
+    /// 地点名（剧本产出）。
+    pub location: String,
+    /// 关键道具名，JSON 字符串数组。
+    pub props_json: String,
+    /// 对白，JSON 数组 `[{character, speech_type, text}]`。本阶段只存不用。
+    pub dialogues_json: String,
 }
 
 impl Scene {
@@ -191,6 +199,8 @@ pub struct SceneReference {
     /// 给人看的名字，比如「林小满 标准像」。
     pub label: String,
     pub created_at: String,
+    /// 自动挂上的角色标准像指向角色；手动参考图为 `None`。
+    pub character_id: Option<String>,
 }
 
 impl SceneReference {
@@ -258,6 +268,123 @@ impl SceneImage {
     pub fn status(&self) -> CandidateStatus {
         CandidateStatus::from_str(&self.status)
     }
+}
+
+/// 创作方案（每个项目一份）。
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ProjectPlan {
+    pub project_id: String,
+    /// 选题输入：创意 / 题材 / 集数 / 每集秒数。
+    pub input_json: String,
+    /// 模型产出并经用户修改的方案 JSON。
+    pub plan_json: String,
+    /// `empty` / `generating` / `ready` / `failed`。
+    pub status: String,
+    pub error: Option<String>,
+    pub updated_at: String,
+}
+
+/// 一集。
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Episode {
+    pub id: String,
+    pub project_id: String,
+    /// 第几集，从 1 开始；对应 `scenes.episode`。
+    pub n: i64,
+    pub title: String,
+    pub brief: String,
+    pub hook: String,
+    pub target_duration: i64,
+    pub target_scenes: i64,
+    /// 本集剧本正文。
+    pub script_text: String,
+    pub visual_bible: String,
+    /// `empty` / `generating` / `ready` / `failed`。
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 角色。档案字段与旧仓库 `character_profile.go` 一致。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Character {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub role: String,
+    pub gender: String,
+    pub appearance: String,
+    pub personality: String,
+    pub background: String,
+    pub relationships: String,
+    pub emotions: String,
+    pub habits: String,
+    pub wardrobe_detail: String,
+    pub lighting_mood: String,
+    pub color_palette: String,
+    /// 标准像提示词（确定性拼装，可改）。
+    pub reference_prompt: String,
+    /// `draft` / `approved`。只有 approved 才能生标准像。
+    pub profile_status: String,
+    pub selected_image_id: Option<String>,
+    /// 档案生成状态：`idle` / `generating` / `failed`。
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 角色标准像候选，与 [`SceneImage`] 同构。
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CharacterImage {
+    pub id: String,
+    pub character_id: String,
+    pub provider: String,
+    pub provider_job_id: Option<String>,
+    pub image_url: Option<String>,
+    pub file_path: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub prompt_sent: Option<String>,
+    pub size: Option<String>,
+    pub quality: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub selected: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl CharacterImage {
+    pub fn status(&self) -> CandidateStatus {
+        CandidateStatus::from_str(&self.status)
+    }
+}
+
+/// 分镜里的角色。`kind` 是 `visible` / `voice` / `mentioned`；
+/// **只有 `visible` 会自动挂标准像**。
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct SceneCharacter {
+    pub scene_id: String,
+    pub character_id: String,
+    pub kind: String,
+    pub ord: i64,
+}
+
+/// 剧本产出的一镜，写库前的形态（见 `Db::replace_episode_scenes`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SceneDraft {
+    pub id: String,
+    pub title: String,
+    pub prompt_zh: String,
+    pub image_prompt: String,
+    pub duration_secs: i64,
+    pub location: String,
+    pub props_json: String,
+    pub dialogues_json: String,
+    /// `(character_id, kind)`，顺序即出场顺序。
+    pub cast: Vec<(String, String)>,
 }
 
 /// 云端任务。

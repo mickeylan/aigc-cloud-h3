@@ -45,6 +45,12 @@ pub fn run() {
     let db = tauri::async_runtime::block_on(schema::Db::open(&data_dir.join("manju.db")))
         .expect("打开数据库失败");
     let settings = tauri::async_runtime::block_on(AppState::load_settings(&db));
+    // 上次退出时还在跑的文本生成已随进程中断，标成失败，否则会一直卡在「生成中」
+    if let Err(e) =
+        tauri::async_runtime::block_on(db.fail_interrupted_generations(&manju_service::now_iso()))
+    {
+        tracing::warn!("清理中断的生成失败：{e}");
+    }
     let state = AppState {
         db,
         data_dir,
@@ -97,6 +103,20 @@ pub fn run() {
             commands::select_scene_image,
             commands::cancel_scene_image,
             commands::use_scene_image_as_reference,
+            commands::get_drama,
+            commands::generate_plan,
+            commands::save_plan_json,
+            commands::generate_episode_script,
+            commands::create_character,
+            commands::update_character,
+            commands::delete_character,
+            commands::generate_character_profile,
+            commands::build_reference_prompt,
+            commands::generate_character_portrait,
+            commands::list_character_images,
+            commands::select_character_image,
+            commands::cancel_character_image,
+            commands::list_scene_characters,
         ])
         .run(tauri::generate_context!())
         .expect("启动漫剧客户端失败");

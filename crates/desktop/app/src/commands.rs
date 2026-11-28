@@ -2,7 +2,7 @@
 
 use manju_service::state::{AppState, Settings};
 use manju_service::utils::{new_id, now_iso};
-use manju_service::worker;
+use manju_service::{drama, worker};
 use schema::models::{Project, Scene, SceneImage, SceneReference, Task, VideoCandidate};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -17,6 +17,9 @@ pub struct SettingsView {
     pub video_concurrency: i64,
     pub poll_interval_secs: i64,
     pub image_quality: String,
+    pub text_base_url: String,
+    pub text_api_key_masked: String,
+    pub text_model: String,
 }
 
 impl SettingsView {
@@ -29,6 +32,9 @@ impl SettingsView {
             video_concurrency: s.video_concurrency,
             poll_interval_secs: s.poll_interval_secs,
             image_quality: s.image_quality.clone(),
+            text_base_url: s.text_base_url.clone(),
+            text_api_key_masked: s.masked_text_key(),
+            text_model: s.text_model.clone(),
         }
     }
 }
@@ -43,6 +49,13 @@ pub struct SettingsInput {
     pub video_concurrency: i64,
     pub poll_interval_secs: i64,
     pub image_quality: String,
+    #[serde(default)]
+    pub text_base_url: String,
+    /// 同栖枢 Key：空或带 **** 表示不改。
+    #[serde(default)]
+    pub text_api_key: String,
+    #[serde(default)]
+    pub text_model: String,
 }
 
 #[tauri::command]
@@ -79,6 +92,22 @@ pub async fn save_settings(
     if qishu_client::IMAGE_QUALITIES.contains(&settings.image_quality.as_str()) {
         current.image_quality = settings.image_quality.clone();
     }
+    let text_base = settings.text_base_url.trim();
+    current.text_base_url = if text_base.is_empty() {
+        chat_client::DEFAULT_BASE_URL.to_string()
+    } else {
+        text_base.trim_end_matches('/').to_string()
+    };
+    let text_key = settings.text_api_key.trim();
+    if !text_key.is_empty() && !text_key.contains("****") {
+        current.text_api_key = text_key.to_string();
+    }
+    let text_model = settings.text_model.trim();
+    current.text_model = if text_model.is_empty() {
+        chat_client::DEFAULT_MODEL.to_string()
+    } else {
+        text_model.to_string()
+    };
 
     // 落库（Key 只在本机数据库里）
     state
@@ -116,6 +145,13 @@ pub async fn save_settings(
         .set_setting("image_quality", &current.image_quality)
         .await
         .map_err(|e| e.to_string())?;
+    for (k, v) in [
+        ("text_base_url", &current.text_base_url),
+        ("text_api_key", &current.text_api_key),
+        ("text_model", &current.text_model),
+    ] {
+        state.db.set_setting(k, v).await.map_err(|e| e.to_string())?;
+    }
 
     *state.settings.write().await = current.clone();
     Ok(SettingsView::from_settings(&current))
@@ -463,4 +499,132 @@ pub async fn reveal_path(app: tauri::AppHandle, path: String) -> Result<(), Stri
     app.opener()
         .reveal_item_in_dir(&p)
         .map_err(|e| e.to_string())
+}
+
+// ---------- 剧本链路（M8） ----------
+
+/// 创作页一次拉全：方案、分集、角色。
+#[derive(Clone, Debug, Serialize)]
+pub struct DramaView {
+    pub plan: Option<schema::models::ProjectPlan>,
+    pub episodes: Vec<schema::models::Episode>,
+    pub characters: Vec<schema::models::Character>,
+}
+
+#[tauri::command]
+pub async fn get_drama(state: State<'_, AppState>, project_id: String) -> Result<DramaView, String> {
+    Ok(DramaView {
+        plan: state.db.get_plan(&project_id).await.map_err(|e| e.to_string())?,
+        episodes: state.db.list_episodes(&project_id).await.map_err(|e| e.to_string())?,
+        characters: state.db.list_characters(&project_id).await.map_err(|e| e.to_string())?,
+    })
+}
+
+/// 开始生成创作方案（后台跑，前端轮询 `get_drama` 看状态）。
+#[tauri::command]
+pub async fn generate_plan(
+    state: State<'_, AppState>,
+    project_id: String,
+    input: manju_core::script::PlanInput,
+) -> Result<(), String> {
+    drama::begin_plan(&state, &project_id, &input).await?;
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move { drama::run_plan(&st, &project_id, &input).await });
+    Ok(())
+}
+
+/// 用户手改方案 JSON 后保存。必须仍是合法 JSON 对象。
+#[tauri::command]
+pub async fn save_plan_json(state: State<'_, AppState>, project_id: String, plan_json: String) -> Result<(), String> {
+    let norm = manju_core::script::normalize_plan_json(&plan_json).map_err(|e| e.to_string())?;
+    state.db.set_plan_json(&project_id, &norm, &now_iso()).await.map_err(|e| e.to_string())
+}
+
+/// 开始生成一集剧本。成功后**整集替换**该集分镜，前端调用前必须让用户确认。
+#[tauri::command]
+pub async fn generate_episode_script(state: State<'_, AppState>, episode_id: String) -> Result<(), String> {
+    drama::begin_episode(&state, &episode_id).await?;
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move { drama::run_episode(&st, &episode_id).await });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn create_character(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+) -> Result<schema::models::Character, String> {
+    let c = schema::models::Character {
+        id: new_id(),
+        project_id,
+        name: name.trim().to_string(),
+        profile_status: "draft".into(),
+        ..Default::default()
+    };
+    state.db.create_character(&c, &now_iso()).await.map_err(|e| e.to_string())
+}
+
+/// 保存档案（含审核状态与标准像提示词）。
+#[tauri::command]
+pub async fn update_character(
+    state: State<'_, AppState>,
+    character: schema::models::Character,
+) -> Result<schema::models::Character, String> {
+    state.db.update_character_profile(&character, &now_iso()).await.map_err(|e| e.to_string())?;
+    state.db.get_character(&character.id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_character(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_character(&id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn generate_character_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    drama::begin_profile(&state, &id).await?;
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move { drama::run_profile(&st, &id).await });
+    Ok(())
+}
+
+/// 按当前档案重新拼标准像提示词（不落库）。
+#[tauri::command]
+pub async fn build_reference_prompt(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    drama::build_reference_prompt(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn generate_character_portrait(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    if state.settings_snapshot().await.qishu_api_key.trim().is_empty() {
+        return Err("请先在设置里填写栖枢 API Key".into());
+    }
+    drama::generate_portrait(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn list_character_images(
+    state: State<'_, AppState>,
+    character_id: String,
+) -> Result<Vec<schema::models::CharacterImage>, String> {
+    state.db.list_character_images(&character_id).await.map_err(|e| e.to_string())
+}
+
+/// 选定标准像并自动挂到该角色可见的分镜。返回受影响的分镜数。
+#[tauri::command]
+pub async fn select_character_image(state: State<'_, AppState>, id: String) -> Result<usize, String> {
+    Ok(drama::select_portrait(&state, &id).await?.len())
+}
+
+#[tauri::command]
+pub async fn cancel_character_image(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    worker::cancel_portrait(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn list_scene_characters(
+    state: State<'_, AppState>,
+    scene_id: String,
+) -> Result<Vec<schema::models::SceneCharacter>, String> {
+    state.db.list_scene_characters(&scene_id).await.map_err(|e| e.to_string())
 }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/api_clients/qishu_client",
+  "crates/api_clients/chat_client",
   "crates/schema",
   "crates/core",
   "crates/service",
@@ -29,6 +30,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # 栖枢 provider
 qishu_client = { path = "crates/api_clients/qishu_client" }
+# 文本模型 provider（MiniMax）
+chat_client = { path = "crates/api_clients/chat_client" }
 # 数据模型
 schema = { path = "crates/schema" }
 # 漫剧业务规则

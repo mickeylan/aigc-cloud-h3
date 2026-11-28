@@ -23,6 +23,11 @@ export interface Scene {
   selected_candidate_id: string | null;
   created_at: string;
   updated_at: string;
+  /** 剧本产出的静态画面提示词；非空时生图优先用它 */
+  image_prompt: string;
+  location: string;
+  props_json: string;
+  dialogues_json: string;
 }
 
 /** 参考图 */
@@ -34,6 +39,8 @@ export interface SceneReference {
   file_path: string;
   label: string;
   created_at: string;
+  /** 自动挂上的角色标准像才有 */
+  character_id: string | null;
 }
 
 /** 视频候选 */
@@ -97,6 +104,9 @@ export interface SettingsView {
   video_concurrency: number;
   poll_interval_secs: number;
   image_quality: string;
+  text_base_url: string;
+  text_api_key_masked: string;
+  text_model: string;
 }
 
 export interface SettingsInput {
@@ -107,6 +117,86 @@ export interface SettingsInput {
   video_concurrency: number;
   poll_interval_secs: number;
   image_quality: string;
+  text_base_url: string;
+  text_api_key: string;
+  text_model: string;
+}
+
+/** 选题输入 */
+export interface PlanInput {
+  idea: string;
+  genre: string;
+  episodes: number;
+  episode_seconds: number;
+}
+
+/** 生成状态：empty / generating / ready / failed（角色档案是 idle / generating / failed） */
+export interface ProjectPlan {
+  project_id: string;
+  input_json: string;
+  plan_json: string;
+  status: string;
+  error: string | null;
+  updated_at: string;
+}
+
+export interface Episode {
+  id: string;
+  project_id: string;
+  n: number;
+  title: string;
+  brief: string;
+  hook: string;
+  target_duration: number;
+  target_scenes: number;
+  script_text: string;
+  visual_bible: string;
+  status: string;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Character {
+  id: string;
+  project_id: string;
+  name: string;
+  role: string;
+  gender: string;
+  appearance: string;
+  personality: string;
+  background: string;
+  relationships: string;
+  emotions: string;
+  habits: string;
+  wardrobe_detail: string;
+  lighting_mood: string;
+  color_palette: string;
+  reference_prompt: string;
+  /** draft / approved；只有 approved 才能生标准像 */
+  profile_status: string;
+  selected_image_id: string | null;
+  status: string;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 角色标准像，与 SceneImage 同构 */
+export type CharacterImage = Omit<SceneImage, "scene_id"> & { character_id: string };
+
+export interface SceneCharacter {
+  scene_id: string;
+  character_id: string;
+  /** visible / voice / mentioned；只有 visible 自动挂标准像 */
+  kind: string;
+  ord: number;
+}
+
+export interface DramaView {
+  plan: ProjectPlan | null;
+  episodes: Episode[];
+  characters: Character[];
 }
 
 export interface GenerateResult {
@@ -164,6 +254,27 @@ export const api = {
   cancelSceneImage: (id: string) => invoke<void>("cancel_scene_image", { id }),
   useSceneImageAsReference: (id: string) =>
     invoke<SceneReference>("use_scene_image_as_reference", { id }),
+
+  getDrama: (projectId: string) => invoke<DramaView>("get_drama", { projectId }),
+  generatePlan: (projectId: string, input: PlanInput) =>
+    invoke<void>("generate_plan", { projectId, input }),
+  savePlanJson: (projectId: string, planJson: string) =>
+    invoke<void>("save_plan_json", { projectId, planJson }),
+  generateEpisodeScript: (episodeId: string) =>
+    invoke<void>("generate_episode_script", { episodeId }),
+  createCharacter: (projectId: string, name: string) =>
+    invoke<Character>("create_character", { projectId, name }),
+  updateCharacter: (character: Character) => invoke<Character>("update_character", { character }),
+  deleteCharacter: (id: string) => invoke<void>("delete_character", { id }),
+  generateCharacterProfile: (id: string) => invoke<void>("generate_character_profile", { id }),
+  buildReferencePrompt: (id: string) => invoke<string>("build_reference_prompt", { id }),
+  generateCharacterPortrait: (id: string) => invoke<string>("generate_character_portrait", { id }),
+  listCharacterImages: (characterId: string) =>
+    invoke<CharacterImage[]>("list_character_images", { characterId }),
+  selectCharacterImage: (id: string) => invoke<number>("select_character_image", { id }),
+  cancelCharacterImage: (id: string) => invoke<void>("cancel_character_image", { id }),
+  listSceneCharacters: (sceneId: string) =>
+    invoke<SceneCharacter[]>("list_scene_characters", { sceneId }),
 };
 
 /** 本地文件路径转成能播放/显示的 URL。 */

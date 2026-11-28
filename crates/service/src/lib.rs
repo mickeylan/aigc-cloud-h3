@@ -3,6 +3,7 @@
 //! 这一层**不依赖 Tauri**，所以能脱离桌面壳单独测试（见 `crates/service/tests/`）。
 //! 需要通知前端时，通过 [`EventSink`] 回调，不直接碰 Tauri 的 API。
 
+pub mod drama;
 pub mod state;
 pub mod utils;
 pub mod worker;
