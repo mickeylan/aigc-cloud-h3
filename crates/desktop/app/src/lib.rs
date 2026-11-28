@@ -1,0 +1,91 @@
+//! 漫剧桌面客户端（Tauri v2 壳）。
+//!
+//! 分层照着 artcraft：
+//! - `qishu_client`：云端 provider，一个提供方一个 crate
+//! - `schema`：SQLite 数据模型与仓储
+//! - `manju_core`：漫剧业务规则（参考图编号、提示词拼装、合成）
+//! - `manju_service`：生成服务层（提交/轮询/落盘），**不依赖 Tauri**，可独立测试
+//! - `manju_desktop`：Tauri 壳，把上面几层暴露成命令
+//!
+//! 注意：`manju_service` 与 `manju_desktop` 分开是有原因的——
+//! Tauri 在 Windows 上会拖进 WebView2 的动态库，测试二进制直接链接会加载失败
+//! （STATUS_ENTRYPOINT_NOT_FOUND）。服务层不依赖 Tauri，端到端测试才能跑。
+
+pub mod commands;
+
+use std::sync::Arc;
+
+use manju_service::state::AppState;
+use serde_json::Value;
+use tauri::Emitter;
+
+/// 把 Tauri 的事件系统包成服务层要的 `EventSink`。
+struct TauriSink {
+    app: tauri::AppHandle,
+}
+
+impl manju_service::EventSink for TauriSink {
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = self.app.emit(event, payload);
+    }
+}
+
+/// 应用入口。
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let data_dir = AppState::resolve_data_dir();
+    std::fs::create_dir_all(&data_dir).expect("创建数据目录失败");
+
+    let db = tauri::async_runtime::block_on(schema::Db::open(&data_dir.join("manju.db")))
+        .expect("打开数据库失败");
+    let settings = tauri::async_runtime::block_on(AppState::load_settings(&db));
+    let state = AppState {
+        db,
+        data_dir,
+        settings: Arc::new(tokio::sync::RwLock::new(settings)),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup({
+            let state = state.clone();
+            move |app| {
+                let sink: Arc<dyn manju_service::EventSink> =
+                    Arc::new(TauriSink { app: app.handle().clone() });
+                tauri::async_runtime::spawn(manju_service::run_forever(state.clone(), sink));
+                Ok(())
+            }
+        })
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_settings,
+            commands::save_settings,
+            commands::list_projects,
+            commands::create_project,
+            commands::delete_project,
+            commands::list_scenes,
+            commands::create_scene,
+            commands::update_scene,
+            commands::delete_scene,
+            commands::list_references,
+            commands::add_reference,
+            commands::remove_reference,
+            commands::reorder_references,
+            commands::generate_scene_video,
+            commands::list_candidates,
+            commands::select_candidate,
+            commands::cancel_candidate,
+            commands::list_tasks,
+            commands::merge_project,
+            commands::reveal_path,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动漫剧客户端失败");
+}

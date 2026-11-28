@@ -1,0 +1,124 @@
+//! 应用状态与设置。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use schema::Db;
+
+/// 应用标识（数据目录用）。
+pub const APP_ID: &str = "com.mickeylan.manju";
+
+/// 栖枢相关设置 + 视频默认参数。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    /// 栖枢 Base URL。空表示用实测可用的默认值。
+    #[serde(default)]
+    pub qishu_base_url: String,
+    #[serde(default)]
+    pub qishu_api_key: String,
+    /// 默认分辨率档位。
+    #[serde(default = "default_resolution")]
+    pub video_resolution: String,
+    /// 视频是否自带音轨（漫剧自己配音时要关）。
+    #[serde(default)]
+    pub video_generate_audio: bool,
+    /// 同时跑几个视频任务。
+    #[serde(default = "default_concurrency")]
+    pub video_concurrency: i64,
+    /// 轮询间隔（秒）。
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval_secs: i64,
+}
+
+fn default_resolution() -> String {
+    "720p".to_string()
+}
+fn default_concurrency() -> i64 {
+    2
+}
+fn default_poll_interval() -> i64 {
+    3
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            qishu_base_url: qishu_client::DEFAULT_BASE_URL.to_string(),
+            qishu_api_key: String::new(),
+            video_resolution: default_resolution(),
+            video_generate_audio: false,
+            video_concurrency: default_concurrency(),
+            poll_interval_secs: default_poll_interval(),
+        }
+    }
+}
+
+impl Settings {
+    /// Key 的遮蔽形式，给前端显示用。
+    pub fn masked_key(&self) -> String {
+        let key = self.qishu_api_key.trim();
+        if key.len() < 12 {
+            return if key.is_empty() { String::new() } else { "****".to_string() };
+        }
+        format!("{}****{}", &key[..4], &key[key.len() - 4..])
+    }
+}
+
+/// 应用共享状态。
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub data_dir: PathBuf,
+    pub settings: Arc<tokio::sync::RwLock<Settings>>,
+}
+
+impl AppState {
+    /// 数据目录：`AIGC_CLOUD_CONFIG` 环境变量优先，否则 `%APPDATA%\com.mickeylan.manju`。
+    pub fn resolve_data_dir() -> PathBuf {
+        if let Ok(custom) = std::env::var("AIGC_CLOUD_CONFIG") {
+            if !custom.trim().is_empty() {
+                return PathBuf::from(custom);
+            }
+        }
+        let base = std::env::var("APPDATA")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(base).join(APP_ID)
+    }
+
+    pub async fn settings_snapshot(&self) -> Settings {
+        self.settings.read().await.clone()
+    }
+
+    /// 从数据库把设置读出来。
+    pub async fn load_settings(db: &Db) -> Settings {
+        let mut s = Settings::default();
+        if let Ok(Some(v)) = db.get_setting("qishu_base_url").await {
+            if !v.trim().is_empty() {
+                s.qishu_base_url = v;
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("qishu_api_key").await {
+            s.qishu_api_key = v;
+        }
+        if let Ok(Some(v)) = db.get_setting("video_resolution").await {
+            if !v.trim().is_empty() {
+                s.video_resolution = v;
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("video_generate_audio").await {
+            s.video_generate_audio = v == "true";
+        }
+        if let Ok(Some(v)) = db.get_setting("video_concurrency").await {
+            if let Ok(n) = v.parse() {
+                s.video_concurrency = n;
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("poll_interval_secs").await {
+            if let Ok(n) = v.parse() {
+                s.poll_interval_secs = n;
+            }
+        }
+        s
+    }
+}

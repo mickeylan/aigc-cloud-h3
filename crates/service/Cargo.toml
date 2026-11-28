@@ -1,0 +1,23 @@
+[package]
+name = "manju_service"
+description = "云端生成服务层：提交、轮询、落盘。不依赖 Tauri，可独立测试。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+manju_core.workspace = true
+qishu_client.workspace = true
+schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

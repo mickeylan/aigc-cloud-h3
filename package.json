@@ -1,0 +1,16 @@
+{
+  "name": "manju-workbench",
+  "private": true,
+  "version": "0.1.0",
+  "description": "漫剧工作台：Tauri v2 桌面客户端 + 栖枢云端视频",
+  "scripts": {
+    "tauri:dev": "tauri dev --config crates/desktop/app/tauri.conf.json",
+    "tauri:build": "tauri build --config crates/desktop/app/tauri.conf.json",
+    "tauri:build:nsis": "tauri build --config crates/desktop/app/tauri.conf.json --bundles nsis",
+    "frontend:dev": "npm --prefix frontend run dev",
+    "frontend:build": "npm --prefix frontend run build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.6"
+  }
+}

@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"漫剧客户端默认权限","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-start-dragging","dialog:default","opener:default"]}}

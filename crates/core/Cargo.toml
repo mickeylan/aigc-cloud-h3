@@ -1,0 +1,23 @@
+[package]
+name = "manju_core"
+description = "漫剧业务规则：参考图编号、提示词拼装、成片合成"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 注意：不能叫 `core`——那会在 doctest 里遮蔽 sysroot 的 `core` crate。
+[lib]
+name = "manju_core"
+path = "src/lib.rs"
+
+[dependencies]
+qishu_client.workspace = true
+schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

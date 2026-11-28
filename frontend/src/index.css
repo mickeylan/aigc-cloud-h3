@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  @apply bg-ink-900 text-slate-200 antialiased;
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center gap-1.5 rounded-md border border-ink-500 bg-ink-700 px-3 py-1.5 text-sm
+      text-slate-200 transition hover:bg-ink-600 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply border-accent bg-accent text-ink-900 hover:bg-accent/90;
+  }
+  .btn-danger {
+    @apply border-rose-900/60 text-rose-300 hover:bg-rose-950/50;
+  }
+  .field {
+    @apply w-full rounded-md border border-ink-500 bg-ink-800 px-3 py-2 text-sm outline-none
+      focus:border-accent;
+  }
+  .card {
+    @apply rounded-lg border border-ink-600 bg-ink-800 p-4;
+  }
+  .label {
+    @apply mb-1 block text-xs text-slate-400;
+  }
+}
