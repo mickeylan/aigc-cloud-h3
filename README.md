@@ -174,7 +174,8 @@ cargo test -p manju_service --test live_image_e2e -- --ignored --nocapture
 ## 已知限制
 
 - 栖枢单条视频 5–10 分钟，界面会显示「生成中」，别以为卡死了
-- 首帧（`frames.start`）**不保证**约束第一帧，只当尽力而为
+- 首帧（`frames.start`）：只带首帧时实测能约束第 0 帧；和多张参考图混用时没约束住（T2/T2b），
+  所以仍只当尽力而为。详见 `docs/2026-11-28-栖枢首帧复测.md`
 - 栖枢提交阶段不校验全部字段，个别错误要等几分钟生成时才发现
 - 栖枢生图用 `rsclaw-image-v3`，1024×1024 low 实测约 2.5 分钟；画质档位
   `auto/low/medium/high/standard/hd`（standard==medium，hd==high）
