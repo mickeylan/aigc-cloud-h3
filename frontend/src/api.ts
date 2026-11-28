@@ -69,6 +69,26 @@ export interface Task {
   updated_at: string;
 }
 
+/** 分镜画面（生图候选） */
+export interface SceneImage {
+  id: string;
+  scene_id: string;
+  provider: string;
+  provider_job_id: string | null;
+  image_url: string | null;
+  file_path: string | null;
+  status: string;
+  error: string | null;
+  prompt_sent: string | null;
+  size: string | null;
+  quality: string | null;
+  width: number | null;
+  height: number | null;
+  selected: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SettingsView {
   qishu_base_url: string;
   qishu_api_key_masked: string;
@@ -76,6 +96,7 @@ export interface SettingsView {
   video_generate_audio: boolean;
   video_concurrency: number;
   poll_interval_secs: number;
+  image_quality: string;
 }
 
 export interface SettingsInput {
@@ -85,11 +106,20 @@ export interface SettingsInput {
   video_generate_audio: boolean;
   video_concurrency: number;
   poll_interval_secs: number;
+  image_quality: string;
 }
 
 export interface GenerateResult {
   candidate_id: string;
   prompt_sent: string;
+  estimated_minutes: number;
+}
+
+export interface GenerateImageResult {
+  image_id: string;
+  prompt_sent: string;
+  size: string;
+  quality: string;
   estimated_minutes: number;
 }
 
@@ -126,6 +156,14 @@ export const api = {
   listTasks: () => invoke<Task[]>("list_tasks"),
   mergeProject: (projectId: string) => invoke<string>("merge_project", { projectId }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+
+  generateSceneImage: (sceneId: string) =>
+    invoke<GenerateImageResult>("generate_scene_image", { sceneId }),
+  listSceneImages: (sceneId: string) => invoke<SceneImage[]>("list_scene_images", { sceneId }),
+  selectSceneImage: (id: string) => invoke<void>("select_scene_image", { id }),
+  cancelSceneImage: (id: string) => invoke<void>("cancel_scene_image", { id }),
+  useSceneImageAsReference: (id: string) =>
+    invoke<SceneReference>("use_scene_image_as_reference", { id }),
 };
 
 /** 本地文件路径转成能播放/显示的 URL。 */

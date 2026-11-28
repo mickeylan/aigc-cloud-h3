@@ -28,6 +28,11 @@ pub enum QishuError {
     /// 落盘失败。
     #[error("文件写入失败：{0}")]
     Io(#[from] std::io::Error),
+
+    /// 图片还没生成好。栖枢在生成期间 GET 图片地址会返回 409。
+    /// 这不是错误，是「再等等」。
+    #[error("图片还在生成中")]
+    ImageNotReady,
 }
 
 impl QishuError {

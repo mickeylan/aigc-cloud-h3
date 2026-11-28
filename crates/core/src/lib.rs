@@ -12,7 +12,27 @@ pub use prompt::{
     prepare_video, PrepareError, PreparedReference, PreparedVideo, RefInput,
 };
 
-use qishu_client::{Frames, ImageAsset, Reference, VideoRequest};
+use qishu_client::{Frames, ImageAsset, ImageRequest, Reference, VideoRequest};
+
+/// 把分镜提示词转成栖枢文生图请求。
+///
+/// - `size` 按项目画幅换算成像素（栖枢只认「宽x高」）
+/// - `quality`：`low` 更快，`medium` 默认，`high` 更精细但更慢更贵
+///
+/// 文生图模型是中文友好的，所以这里直接用中文提示词；
+/// 英文执行稿是给视频模型用的。
+pub fn to_qishu_image_request(
+    prompt: &str,
+    aspect_ratio: &str,
+    quality: &str,
+) -> ImageRequest {
+    ImageRequest {
+        prompt: prompt.trim().to_string(),
+        size: qishu_client::image_request::size_for_aspect_ratio(aspect_ratio).to_string(),
+        quality: quality.to_string(),
+        ..Default::default()
+    }
+}
 
 /// 把拼装好的分镜素材转成栖枢请求。
 ///
@@ -85,5 +105,18 @@ mod tests {
         assert!(!req.prompt_optimizer);
         assert!(!req.generate_audio);
         assert!(req.validate().is_ok());
+    }
+
+    #[test]
+    fn 生图请求按画幅换算尺寸() {
+        let req = to_qishu_image_request("  一个红卡  ", "9:16", "low");
+        assert_eq!(req.prompt, "一个红卡");
+        assert_eq!(req.size, "720x1280");
+        assert_eq!(req.quality, "low");
+        assert_eq!(req.model, "rsclaw-image-v3");
+        assert!(req.validate().is_ok());
+
+        let req = to_qishu_image_request("x", "16:9", "high");
+        assert_eq!(req.size, "1280x720");
     }
 }

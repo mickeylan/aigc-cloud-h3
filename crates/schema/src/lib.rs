@@ -9,7 +9,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use crate::migrations::MIGRATIONS;
-use crate::models::{Project, Scene, SceneReference, Task, VideoCandidate};
+use crate::models::{Project, Scene, SceneImage, SceneReference, Task, VideoCandidate};
 
 /// 数据层错误。
 #[derive(Debug, thiserror::Error)]
@@ -457,6 +457,142 @@ impl Db {
     pub async fn list_active_candidates(&self) -> Result<Vec<VideoCandidate>, DbError> {
         Ok(sqlx::query_as::<_, VideoCandidate>(
             "SELECT * FROM video_candidates WHERE status IN ('pending','running') ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    // ---------- 分镜画面（生图） ----------
+
+    pub async fn list_images(&self, scene_id: &str) -> Result<Vec<SceneImage>, DbError> {
+        Ok(sqlx::query_as::<_, SceneImage>(
+            "SELECT * FROM scene_images WHERE scene_id = ? ORDER BY created_at",
+        )
+        .bind(scene_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn get_image(&self, id: &str) -> Result<SceneImage, DbError> {
+        sqlx::query_as::<_, SceneImage>("SELECT * FROM scene_images WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("画面 {id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_image(
+        &self,
+        id: &str,
+        scene_id: &str,
+        provider: &str,
+        prompt_sent: &str,
+        size: &str,
+        quality: &str,
+        now: &str,
+    ) -> Result<SceneImage, DbError> {
+        sqlx::query(
+            "INSERT INTO scene_images (id, scene_id, provider, status, prompt_sent, size, quality, selected, created_at, updated_at)
+             VALUES (?, ?, ?, 'pending', ?, ?, ?, 0, ?, ?)",
+        )
+        .bind(id)
+        .bind(scene_id)
+        .bind(provider)
+        .bind(prompt_sent)
+        .bind(size)
+        .bind(quality)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        self.get_image(id).await
+    }
+
+    /// 提交成功后：记下 job id 和图片地址。
+    pub async fn update_image_job(
+        &self,
+        id: &str,
+        provider_job_id: &str,
+        image_url: Option<&str>,
+        now: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE scene_images SET provider_job_id = ?, image_url = ?, status = 'running', updated_at = ? WHERE id = ?",
+        )
+        .bind(provider_job_id)
+        .bind(image_url)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 图片下载完成后：记下本地路径和尺寸。
+    pub async fn complete_image(
+        &self,
+        id: &str,
+        file_path: &str,
+        width: i64,
+        height: i64,
+        now: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE scene_images SET status = 'completed', file_path = ?, width = ?, height = ?, error = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(file_path)
+        .bind(width)
+        .bind(height)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn fail_image(&self, id: &str, error: &str, now: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE scene_images SET status = 'failed', error = ?, updated_at = ? WHERE id = ?")
+            .bind(error)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 选定一张画面。同一个分镜下只允许一个 `selected = 1`。
+    pub async fn select_image(&self, id: &str, now: &str) -> Result<(), DbError> {
+        let image = self.get_image(id).await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE scene_images SET selected = 0, updated_at = ? WHERE scene_id = ?")
+            .bind(now)
+            .bind(&image.scene_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE scene_images SET selected = 1, updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn cancel_image(&self, id: &str, now: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE scene_images SET status = 'cancelled', updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 所有还在跑或排队的画面（重启后恢复轮询用）。
+    pub async fn list_active_images(&self) -> Result<Vec<SceneImage>, DbError> {
+        Ok(sqlx::query_as::<_, SceneImage>(
+            "SELECT * FROM scene_images WHERE status IN ('pending','running') ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await?)

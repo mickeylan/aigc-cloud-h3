@@ -93,6 +93,45 @@ impl Job {
     }
 }
 
+/// 文生图提交响应（OpenAI Images 形状）。
+///
+/// 实测返回：
+/// `{"created":1795844755,"data":[{"url":"https://api.qishu.chenganhd.cn/v1/images/job_xxx/content"}],
+///   "id":"job_db82c617bfc14e35a62e0e5fe4580a07","status":"processing"}`
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ImageSubmission {
+    /// 任务 id，形态是 `job_...`，用来轮询 `GET /v1/jobs/{id}`。
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 兼容个别部署返回 `job_id`。
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub created: Option<i64>,
+    #[serde(default)]
+    pub data: Option<Vec<ImageData>>,
+}
+
+/// `data[]` 里的一项。目前只有 `url`。
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ImageData {
+    pub url: String,
+}
+
+impl ImageSubmission {
+    /// 任务 id。两种字段名都兼容。
+    pub fn job_id(&self) -> Option<&str> {
+        self.id.as_deref().or(self.job_id.as_deref())
+    }
+
+    /// 图片地址。生成期间 GET 它会返回 409。
+    pub fn image_url(&self) -> Option<&str> {
+        self.data.as_ref()?.first().map(|d| d.url.as_str())
+    }
+}
+
 /// 从错误体里抽出来的错误信息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorDetail {
@@ -210,5 +249,29 @@ mod tests {
         let body = r#"{"id":"job_x","status":{"state":"weird_new_state"}}"#;
         let job: Job = serde_json::from_str(body).unwrap();
         assert_eq!(job.state(), JobState::Unknown);
+    }
+
+    #[test]
+    fn parse_image_submission() {
+        let body = r#"{
+          "created":1795844755,
+          "data":[{"url":"https://api.qishu.chenganhd.cn/v1/images/job_abc/content"}],
+          "id":"job_abc",
+          "status":"processing"
+        }"#;
+        let s: ImageSubmission = serde_json::from_str(body).unwrap();
+        assert_eq!(s.job_id(), Some("job_abc"));
+        assert_eq!(s.status.as_deref(), Some("processing"));
+        assert_eq!(
+            s.image_url(),
+            Some("https://api.qishu.chenganhd.cn/v1/images/job_abc/content")
+        );
+    }
+
+    #[test]
+    fn image_submission_tolerates_missing_fields() {
+        let s: ImageSubmission = serde_json::from_str(r#"{"status":"processing"}"#).unwrap();
+        assert!(s.job_id().is_none());
+        assert!(s.image_url().is_none());
     }
 }

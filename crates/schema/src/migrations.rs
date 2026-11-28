@@ -82,4 +82,26 @@ pub const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
+    // v2：分镜画面（生图候选）
+    r#"
+    CREATE TABLE IF NOT EXISTS scene_images (
+        id              TEXT PRIMARY KEY,
+        scene_id        TEXT NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+        provider        TEXT NOT NULL DEFAULT 'qishu',
+        provider_job_id TEXT,
+        image_url       TEXT,
+        file_path       TEXT,
+        status          TEXT NOT NULL DEFAULT 'pending',
+        error           TEXT,
+        prompt_sent     TEXT,
+        size            TEXT,
+        quality         TEXT,
+        width           INTEGER,
+        height          INTEGER,
+        selected        INTEGER NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_images_scene ON scene_images(scene_id, created_at);
+    "#,
 ];

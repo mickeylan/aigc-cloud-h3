@@ -228,6 +228,38 @@ impl VideoCandidate {
     }
 }
 
+/// 分镜画面（生图候选）。多候选 + 选定，选定后可作为该镜的参考图。
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct SceneImage {
+    pub id: String,
+    pub scene_id: String,
+    pub provider: String,
+    /// 云端 job id。
+    pub provider_job_id: Option<String>,
+    /// 云端图片地址（免鉴权，生成期间返回 409）。
+    pub image_url: Option<String>,
+    /// 本地落盘路径。
+    pub file_path: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    /// 实际提交给云端的提示词，留档对账。
+    pub prompt_sent: Option<String>,
+    /// 提交用的尺寸，如 `1280x720`。
+    pub size: Option<String>,
+    pub quality: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub selected: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl SceneImage {
+    pub fn status(&self) -> CandidateStatus {
+        CandidateStatus::from_str(&self.status)
+    }
+}
+
 /// 云端任务。
 #[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Task {

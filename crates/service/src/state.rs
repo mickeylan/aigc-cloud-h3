@@ -28,6 +28,9 @@ pub struct Settings {
     /// 轮询间隔（秒）。
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: i64,
+    /// 生图画质档位（栖枢收 auto/low/medium/high/standard/hd）。
+    #[serde(default = "default_image_quality")]
+    pub image_quality: String,
 }
 
 fn default_resolution() -> String {
@@ -39,6 +42,9 @@ fn default_concurrency() -> i64 {
 fn default_poll_interval() -> i64 {
     3
 }
+fn default_image_quality() -> String {
+    "medium".to_string()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -49,6 +55,7 @@ impl Default for Settings {
             video_generate_audio: false,
             video_concurrency: default_concurrency(),
             poll_interval_secs: default_poll_interval(),
+            image_quality: default_image_quality(),
         }
     }
 }
@@ -117,6 +124,11 @@ impl AppState {
         if let Ok(Some(v)) = db.get_setting("poll_interval_secs").await {
             if let Ok(n) = v.parse() {
                 s.poll_interval_secs = n;
+            }
+        }
+        if let Ok(Some(v)) = db.get_setting("image_quality").await {
+            if !v.trim().is_empty() {
+                s.image_quality = v;
             }
         }
         s

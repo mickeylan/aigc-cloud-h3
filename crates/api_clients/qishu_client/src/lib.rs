@@ -11,14 +11,16 @@
 //! 实测细节：成片要等 5–10 分钟；提交阶段不拦大部分字段，所以本地校验很重要。
 
 pub mod error;
+pub mod image_request;
 pub mod request;
 pub mod response;
 
 use std::path::Path;
 
 pub use error::QishuError;
+pub use image_request::{ImageRequest, IMAGE_MODEL, IMAGE_QUALITIES};
 pub use request::{Frames, ImageAsset, Reference, ValidationError, VideoRequest};
-pub use response::{Job, JobState, JobStatus, Output, Usage};
+pub use response::{ImageSubmission, Job, JobState, JobStatus, Output, Usage};
 
 /// 官方文档里写的 Base URL，实测一律 401，不要用。
 pub const BASE_URL_FROM_DOCS: &str = "https://qishu.duoduoyun.work/api/gen";
@@ -129,6 +131,64 @@ impl QishuClient {
     pub async fn download(&self, url: &str, dest: &Path) -> Result<u64, QishuError> {
         let resp = self.anon.get(url).send().await?;
         let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(QishuError::http(status.as_u16(), response::parse_error_body(&body)));
+        }
+        let bytes = resp.bytes().await?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(dest, &bytes)?;
+        Ok(bytes.len() as u64)
+    }
+
+    // ---------------- 文生图 ----------------
+
+    /// 提交一个文生图任务。
+    ///
+    /// 走 OpenAI Images 兼容形状 `POST /v1/images/generations`。返回里同时有
+    /// 任务 id（拿去 `GET /v1/jobs/{id}` 轮询）和图片地址（生成期间 GET 返回 409）。
+    pub async fn submit_image(
+        &self,
+        req: &ImageRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<ImageSubmission, QishuError> {
+        req.validate().map_err(|e| QishuError::Validation(e.0))?;
+
+        let mut builder = self
+            .http
+            .post(format!("{}/v1/images/generations", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&req.to_body());
+        if let Some(key) = idempotency_key {
+            builder = builder.header("Idempotency-Key", key);
+        }
+
+        let resp = builder.send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(QishuError::http(status.as_u16(), response::parse_error_body(&body)));
+        }
+        serde_json::from_str(&body).map_err(|e| {
+            QishuError::Decode(format!(
+                "解析生图提交响应失败：{e}；原文前 300 字：{}",
+                body.chars().take(300).collect::<String>()
+            ))
+        })
+    }
+
+    /// 下载图片。
+    ///
+    /// 实测：生成期间 GET 图片地址返回 **409**（表示还在生成，不是错误），
+    /// 生成完成后返回 200 PNG。图片地址免鉴权，所以不带 Bearer。
+    pub async fn download_image(&self, url: &str, dest: &Path) -> Result<u64, QishuError> {
+        let resp = self.anon.get(url).send().await?;
+        let status = resp.status();
+        if status.as_u16() == 409 {
+            return Err(QishuError::ImageNotReady);
+        }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(QishuError::http(status.as_u16(), response::parse_error_body(&body)));
@@ -287,5 +347,60 @@ mod tests {
         assert_eq!(c.base_url(), "https://x/api/gen");
         let c = QishuClient::new("", "k").unwrap();
         assert_eq!(c.base_url(), DEFAULT_BASE_URL);
+    }
+
+    #[tokio::test]
+    async fn submit_image_returns_job_id_and_url() {
+        let (base, handle) = spawn_mock(vec![(
+            "POST",
+            "/v1/images/generations",
+            200,
+            r#"{"created":1795844755,"data":[{"url":"https://api.x/v1/images/job_abc/content"}],"id":"job_abc","status":"processing"}"#,
+        )]);
+        let client = QishuClient::new(base, "sk-test").unwrap();
+        let req = ImageRequest {
+            prompt: "a red card".into(),
+            size: "1024x1024".into(),
+            quality: "low".into(),
+            ..Default::default()
+        };
+        let sub = client.submit_image(&req, Some("img-1")).await.unwrap();
+        assert_eq!(sub.job_id(), Some("job_abc"));
+        assert_eq!(sub.image_url(), Some("https://api.x/v1/images/job_abc/content"));
+        let seen = handle.join().unwrap();
+        assert!(seen[0].contains("\"model\":\"rsclaw-image-v3\""), "body={}", seen[0]);
+        assert!(seen[0].contains("\"size\":\"1024x1024\""), "body={}", seen[0]);
+        assert!(seen[0].contains("\"quality\":\"low\""), "body={}", seen[0]);
+    }
+
+    #[tokio::test]
+    async fn download_image_409_means_not_ready() {
+        let (base, _handle) = spawn_mock(vec![(
+            "GET",
+            "/content",
+            409,
+            r#"{"error":"image is still generating"}"#,
+        )]);
+        let client = QishuClient::new(&base, "sk-test").unwrap();
+        let dest = std::env::temp_dir().join("qishu_client_test_img.png");
+        match client.download_image(&format!("{}/content", base), &dest).await {
+            Err(QishuError::ImageNotReady) => {}
+            other => panic!("期望 ImageNotReady，实际 {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_image_writes_png() {
+        let (base, _handle) = spawn_mock(vec![("GET", "/content", 200, "png-bytes")]);
+        let client = QishuClient::new(&base, "sk-test").unwrap();
+        let dest = std::env::temp_dir().join("qishu_client_test_img_ok.png");
+        let _ = std::fs::remove_file(&dest);
+        let n = client
+            .download_image(&format!("{}/content", base), &dest)
+            .await
+            .unwrap();
+        assert_eq!(n, 9);
+        assert!(dest.exists());
+        let _ = std::fs::remove_file(&dest);
     }
 }

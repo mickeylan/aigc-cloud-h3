@@ -1,10 +1,11 @@
 # 漫剧工作台（Manju Workbench）
 
-Tauri v2 桌面客户端 + **栖枢云端视频**。做「分镜 → 栖枢视频 → 成片」的最小闭环。
+Tauri v2 桌面客户端 + **栖枢云端视频 / 文生图**。做「分镜 → 分镜画面 → 栖枢视频 → 成片」的最小闭环。
 
 - 后端：Rust（workspace，5 个 crate）
 - 前端：React 18 + Vite 6 + TypeScript + Tailwind 3
 - 视频算力：栖枢云 API（`https://art.qishu.chenganhd.cn/api/gen`）
+- 生图算力：同一个栖枢接口（`rsclaw-image-v3`），不用另外找提供方
 
 方案与实测记录见 [`docs/2026-11-23-Tauri漫剧客户端方案.md`](docs/2026-11-23-Tauri漫剧客户端方案.md)。
 
@@ -14,7 +15,7 @@ Tauri v2 桌面客户端 + **栖枢云端视频**。做「分镜 → 栖枢视�
 
 ```
 crates/
-  api_clients/qishu_client/   栖枢 provider：提交 / 轮询 / 取消 / 下载
+  api_clients/qishu_client/   栖枢 provider：视频 / 生图，各自提交 / 轮询 / 取消 / 下载
   schema/                     SQLite 实体与迁移
   core/  (manju_core)         漫剧规则：参考图编号、提示词拼装、ffmpeg 合成
   service/ (manju_service)    生成服务层（不依赖 Tauri，可独立测）
@@ -111,11 +112,14 @@ cargo build --release -p manju_desktop --features custom-protocol
 ## 测试
 
 ```bash
-# 全量（42 个，含 mock 端到端）——不花钱、不联网
+# 全量（58 个，含 mock 端到端）——不花钱、不联网
 cargo test --workspace
 
-# 真实栖枢端到端——会花钱（约 ¥0.25/条）并等 5–10 分钟
+# 真实栖枢视频端到端——会花钱（约 ¥0.25/条）并等 5–10 分钟
 cargo test -p manju_service --test live_e2e -- --ignored --nocapture
+
+# 真实栖枢生图端到端——便宜一些，也要等 2–3 分钟
+cargo test -p manju_service --test live_image_e2e -- --ignored --nocapture
 ```
 
 `live_e2e` 会：
@@ -125,6 +129,29 @@ cargo test -p manju_service --test live_e2e -- --ignored --nocapture
 3. 轮询到完成，下载落盘
 4. 断言首帧**偏红**（证明参考图真的进了模型）
 5. ffmpeg 合并成片
+
+`live_image_e2e` 会建一个分镜、用中文提示词提交一条 1024×1024 low 的文生图，
+等它出图、下载落盘，然后断言画面**偏红**（提示词要的是「红卡 + 白色数字 1」）。
+实测 150.52 秒、735 KB、主色 rgb (179, 13, 15)。
+
+---
+
+## 怎么用
+
+1. **设置页**填栖枢 API Key（只存本机 SQLite，不写日志），Base URL 保持
+   `https://art.qishu.chenganhd.cn/api/gen`。想生图再挑一个「生图画质」（默认 medium）。
+2. **项目页**建项目、选画幅。
+3. 进项目 → 建分镜：
+   - 「中文提示词」是给人看的兜底稿；
+   - 「英文执行稿」是**逐字**发给模型的稿子。留空就用中文；写了「参考图2」「图 2」
+     这类会自动转成 `<Picture 2>`。
+   - 时长是 4–15 的整数（**2K 只收 5/10/15**）。
+4. **参考图**：按 `+ 角色 / + 场景 / + 画风 / + 首帧` 加，顺序就是 `<Picture N>` 的编号，角色图排最前。
+5. **分镜画面**（可选）：点「生成分镜画面」，栖枢约 2–3 分钟出图。出图后
+   - 「选它」＝把这张标为该分镜的选定画面；
+   - 「作参考图」＝把它加成 `scene` 角色的参考图，喂给后面的视频生成。
+6. **生成视频**：5–10 分钟。完成后可以「选定」某条候选。
+7. 每镜都选定后，回到项目页「合并成片」。
 
 ---
 
@@ -136,10 +163,11 @@ cargo test -p manju_service --test live_e2e -- --ignored --nocapture
 
 ## 本轮范围
 
-**做**：项目 → 分镜 → 参考图编号（`<Picture N>`）→ 提示词拼装 → 栖枢视频 → 多候选 → 选定 → 合并成片。
+**做**：项目 → 分镜 → 参考图编号（`<Picture N>`）→ 提示词拼装 → 栖枢视频 → 多候选 → 选定 → 合并成片；
+外加**分镜画面（生图）**：中文提示词 → 栖枢文生图 → 缩略图 → 「选它」/「作参考图」喂给视频。
 
-**不做**（后续阶段）：创作方案 / 剧本 / 角色标准像 / 分镜画面生图 / 配音 / 字幕 / 一键全片。
-栖枢只公开视频接口，生图和 TTS 要等接上别的提供方。
+**不做**（后续阶段）：创作方案 / 剧本 / 角色标准像 / 配音 / 字幕 / 一键全片。
+配音要另接 TTS 提供方（栖枢只有视频和图片）。
 
 ---
 
@@ -148,3 +176,5 @@ cargo test -p manju_service --test live_e2e -- --ignored --nocapture
 - 栖枢单条视频 5–10 分钟，界面会显示「生成中」，别以为卡死了
 - 首帧（`frames.start`）**不保证**约束第一帧，只当尽力而为
 - 栖枢提交阶段不校验全部字段，个别错误要等几分钟生成时才发现
+- 栖枢生图用 `rsclaw-image-v3`，1024×1024 low 实测约 2.5 分钟；画质档位
+  `auto/low/medium/high/standard/hd`（standard==medium，hd==high）

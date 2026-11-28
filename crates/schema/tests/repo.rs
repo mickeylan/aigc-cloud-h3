@@ -143,3 +143,49 @@ fn reference_role_parse_is_strict() {
     assert_eq!(ReferenceRole::parse("起始帧"), None);
     assert_eq!(ReferenceRole::parse("startframe"), None);
 }
+
+#[tokio::test]
+async fn scene_images_lifecycle() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "16:9", &now()).await.unwrap();
+    db.create_scene("s1", "p1", 1, 0, "镜一", "提示词", 5, &now()).await.unwrap();
+
+    let img = db
+        .create_image("i1", "s1", "qishu", "一个红卡", "1280x720", "low", &now())
+        .await
+        .unwrap();
+    assert_eq!(img.status, "pending");
+    assert!(img.file_path.is_none());
+
+    db.update_image_job("i1", "job_1", Some("https://x/img"), &now()).await.unwrap();
+    let img = db.get_image("i1").await.unwrap();
+    assert_eq!(img.status, "running");
+    assert_eq!(img.provider_job_id.as_deref(), Some("job_1"));
+    assert_eq!(img.image_url.as_deref(), Some("https://x/img"));
+
+    db.complete_image("i1", "C:/out/i1.png", 1280, 720, &now()).await.unwrap();
+    let img = db.get_image("i1").await.unwrap();
+    assert_eq!(img.status, "completed");
+    assert_eq!(img.file_path.as_deref(), Some("C:/out/i1.png"));
+    assert_eq!(img.width, Some(1280));
+    assert_eq!(img.height, Some(720));
+
+    // 多候选 + 只允许一个 selected
+    db.create_image("i2", "s1", "qishu", "p2", "1280x720", "low", &now()).await.unwrap();
+    db.select_image("i1", &now()).await.unwrap();
+    db.select_image("i2", &now()).await.unwrap();
+    let imgs = db.list_images("s1").await.unwrap();
+    assert_eq!(imgs.iter().filter(|i| i.selected == 1).count(), 1);
+    assert_eq!(imgs.iter().find(|i| i.selected == 1).unwrap().id, "i2");
+}
+
+#[tokio::test]
+async fn deleting_scene_cascades_images() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "16:9", &now()).await.unwrap();
+    db.create_scene("s1", "p1", 1, 0, "镜一", "提示词", 5, &now()).await.unwrap();
+    db.create_image("i1", "s1", "qishu", "p", "1024x1024", "low", &now()).await.unwrap();
+
+    db.delete_scene("s1").await.unwrap();
+    assert!(db.list_images("s1").await.unwrap().is_empty());
+}

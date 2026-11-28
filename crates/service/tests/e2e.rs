@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +25,10 @@ struct Mock {
 }
 
 fn start_mock(video_bytes: Arc<Vec<u8>>) -> Mock {
+    start_mock_with_image(video_bytes, Arc::new(Vec::new()))
+}
+
+fn start_mock_with_image(video_bytes: Arc<Vec<u8>>, image_bytes: Arc<Vec<u8>>) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let poll_count = Arc::new(AtomicUsize::new(0));
@@ -32,6 +36,7 @@ fn start_mock(video_bytes: Arc<Vec<u8>>) -> Mock {
 
     let poll_count_c = poll_count.clone();
     let bodies_c = bodies.clone();
+    let image_bytes_outer = image_bytes.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = match stream {
@@ -41,6 +46,7 @@ fn start_mock(video_bytes: Arc<Vec<u8>>) -> Mock {
             let poll_count = poll_count_c.clone();
             let bodies = bodies_c.clone();
             let video_bytes = video_bytes.clone();
+            let image_bytes = image_bytes_outer.clone();
             let port = port;
 
             std::thread::spawn(move || {
@@ -80,7 +86,33 @@ fn start_mock(video_bytes: Arc<Vec<u8>>) -> Mock {
                     .unwrap_or("/")
                     .to_string();
 
-                let (status, payload, raw) = if path.starts_with("/v1/jobs") && method == "POST" {
+                let (status, payload, raw) = if path == "/v1/images/generations" && method == "POST" {
+                    bodies.lock().unwrap().push(body.clone());
+                    (
+                        200,
+                        format!(
+                            r#"{{"created":1795844755,"data":[{{"url":"http://127.0.0.1:{port}/mock/out.png"}}],"id":"job_mock_img","status":"processing"}}"#
+                        ),
+                        None,
+                    )
+                } else if path == "/v1/jobs/job_mock_img" {
+                    let n = poll_count.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            200,
+                            format!(r#"{{"id":"job_mock_img","status":{{"state":"in_progress"}}}}"#),
+                            None,
+                        )
+                    } else {
+                        (
+                            200,
+                            format!(r#"{{"id":"job_mock_img","status":{{"state":"completed"}}}}"#),
+                            None,
+                        )
+                    }
+                } else if path == "/mock/out.png" {
+                    (200, String::new(), Some(image_bytes.as_ref().clone()))
+                } else if path.starts_with("/v1/jobs") && method == "POST" {
                     bodies.lock().unwrap().push(body.clone());
                     (
                         200,
@@ -349,4 +381,128 @@ fn end_to_end_scene_to_final_video() {
         merged.duration
     );
     assert!(mock.poll_count.load(Ordering::SeqCst) >= 2, "应该至少轮询过两次");
+}
+
+/// 生图端到端：分镜 → 文生图 → 轮询 → 下载落盘 → 选定为参考图。
+#[test]
+fn end_to_end_scene_image() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+
+    // 一张 1×1 PNG 当作「云端出的图」
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD.decode(TINY_PNG).unwrap();
+
+    let video_path = tmp.path().join("src.mp4");
+    let video_bytes = make_test_video(&video_path);
+    let mock = start_mock_with_image(Arc::new(video_bytes), Arc::new(png));
+    let base_url = format!("http://127.0.0.1:{}", mock.port);
+
+    let rt = make_runtime();
+    let state = state_for(&rt, &data_dir, &base_url);
+
+    rt.block_on(async {
+        state.db.create_project("p1", "生图项目", "9:16", &now()).await.unwrap();
+        state
+            .db
+            .create_scene("s1", "p1", 1, 0, "第一镜", "一个红卡", 5, &now())
+            .await
+            .unwrap();
+    });
+
+    // 提交生图
+    let (request, prompt) = rt
+        .block_on(worker::build_image_request(&state, "s1"))
+        .unwrap();
+    assert_eq!(request.size, "720x1280", "9:16 应该换算成 720x1280");
+    assert_eq!(request.quality, "medium");
+    assert_eq!(prompt, "一个红卡");
+    assert!(request.validate().is_ok());
+
+    let image_id = rt
+        .block_on(worker::create_pending_image(
+            &state,
+            "s1",
+            &prompt,
+            &request.size,
+            &request.quality,
+        ))
+        .unwrap();
+
+    // 第一轮：提交
+    let actions = rt.block_on(worker::tick(&state, None));
+    assert!(
+        actions.iter().any(|a| a.contains("画面已提交")),
+        "actions={actions:?}"
+    );
+    let img = rt.block_on(state.db.get_image(&image_id)).unwrap();
+    assert_eq!(img.provider_job_id.as_deref(), Some("job_mock_img"));
+    assert_eq!(img.status(), schema::models::CandidateStatus::Running);
+    assert_eq!(img.image_url.as_deref(), Some(&format!("{base_url}/mock/out.png")[..]));
+
+    // 第二轮：还在生成中，不该有落盘
+    let actions = rt.block_on(worker::tick(&state, None));
+    assert!(
+        !actions.iter().any(|a| a.contains("画面已落盘")),
+        "还没完成时不应该落盘，actions={actions:?}"
+    );
+
+    // 第三轮：完成并下载
+    let actions = rt.block_on(worker::tick(&state, None));
+    assert!(
+        actions.iter().any(|a| a.contains("画面已落盘")),
+        "actions={actions:?}"
+    );
+
+    let img = rt.block_on(state.db.get_image(&image_id)).unwrap();
+    assert_eq!(img.status(), schema::models::CandidateStatus::Completed);
+    let path = PathBuf::from(img.file_path.clone().unwrap());
+    assert!(path.exists(), "画面文件应该落盘：{}", path.display());
+    assert_eq!(img.width, Some(1), "1×1 的 PNG");
+    assert_eq!(img.height, Some(1));
+
+    // 提交内容断言：请求体是扁平的，带中文提示词和尺寸
+    let bodies = mock.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1, "应该只提交了一次");
+    let body = &bodies[0];
+    assert!(body.contains("\"model\":\"rsclaw-image-v3\""), "body={body}");
+    assert!(body.contains("\"prompt\":\"一个红卡\""), "body={body}");
+    assert!(body.contains("\"size\":\"720x1280\""), "body={body}");
+    assert!(body.contains("\"quality\":\"medium\""), "body={body}");
+    assert!(!body.contains("\"kind\""), "生图请求不是 kind 包裹的：{body}");
+    drop(bodies);
+
+    // 选定
+    rt.block_on(async {
+        state.db.select_image(&image_id, &now()).await.unwrap();
+        let imgs = state.db.list_images("s1").await.unwrap();
+        assert_eq!(imgs.iter().filter(|i| i.selected == 1).count(), 1);
+    });
+
+    // 当参考图：角色是 scene，指向同一个文件
+    let r = rt
+        .block_on(worker::use_image_as_reference(&state, &image_id))
+        .unwrap();
+    assert_eq!(r.role, "scene");
+    assert_eq!(r.file_path, img.file_path.clone().unwrap());
+    assert_eq!(r.label, "分镜画面");
+
+    let refs = rt.block_on(state.db.list_references("s1")).unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].id, r.id);
+
+    // 没生成完的画面不能当参考图
+    let pending_id = rt
+        .block_on(worker::create_pending_image(
+            &state,
+            "s1",
+            "另一个提示词",
+            "1024x1024",
+            "low",
+        ))
+        .unwrap();
+    let err = rt
+        .block_on(worker::use_image_as_reference(&state, &pending_id))
+        .unwrap_err();
+    assert!(err.contains("还没生成完"), "err={err}");
 }

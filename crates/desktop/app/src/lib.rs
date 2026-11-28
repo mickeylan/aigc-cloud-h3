@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use manju_service::state::AppState;
 use serde_json::Value;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 /// 把 Tauri 的事件系统包成服务层要的 `EventSink`。
 struct TauriSink {
@@ -57,6 +57,13 @@ pub fn run() {
         .setup({
             let state = state.clone();
             move |app| {
+                // asset 协议默认只放行 $APPDATA 下的内容；
+                // 数据目录被 AIGC_CLOUD_CONFIG 改过时，这里再放行一次。
+                let scope = app.asset_protocol_scope();
+                if let Err(e) = scope.allow_directory(state.data_dir.clone(), true) {
+                    eprintln!("asset scope 放行数据目录失败: {e}");
+                }
+
                 let sink: Arc<dyn manju_service::EventSink> =
                     Arc::new(TauriSink { app: app.handle().clone() });
                 tauri::async_runtime::spawn(manju_service::run_forever(state.clone(), sink));
@@ -85,6 +92,11 @@ pub fn run() {
             commands::list_tasks,
             commands::merge_project,
             commands::reveal_path,
+            commands::generate_scene_image,
+            commands::list_scene_images,
+            commands::select_scene_image,
+            commands::cancel_scene_image,
+            commands::use_scene_image_as_reference,
         ])
         .run(tauri::generate_context!())
         .expect("启动漫剧客户端失败");

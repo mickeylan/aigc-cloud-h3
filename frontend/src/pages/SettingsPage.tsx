@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, type SettingsInput, type SettingsView } from "../api";
 
 const RESOLUTIONS = ["480p", "720p", "1080p", "2k"];
+const IMAGE_QUALITIES = ["auto", "low", "medium", "high", "standard", "hd"];
 
 export default function SettingsPage() {
   const [view, setView] = useState<SettingsView | null>(null);
@@ -12,6 +13,7 @@ export default function SettingsPage() {
     video_generate_audio: false,
     video_concurrency: 2,
     poll_interval_secs: 3,
+    image_quality: "medium",
   });
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +30,7 @@ export default function SettingsPage() {
           video_generate_audio: s.video_generate_audio,
           video_concurrency: s.video_concurrency,
           poll_interval_secs: s.poll_interval_secs,
+          image_quality: s.image_quality,
         }));
       })
       .catch((e) => setError(String(e)));
@@ -131,6 +134,20 @@ export default function SettingsPage() {
                 }
               />
             </div>
+            <div>
+              <label className="label">生图画质</label>
+              <select
+                className="field"
+                value={form.image_quality}
+                onChange={(e) => setForm({ ...form, image_quality: e.target.value })}
+              >
+                {IMAGE_QUALITIES.map((q) => (
+                  <option key={q} value={q}>
+                    {q}
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="flex items-end gap-2">
               <label className="flex items-center gap-2 text-sm text-slate-300">
                 <input
@@ -151,11 +168,12 @@ export default function SettingsPage() {
         </div>
 
         <div className="card mt-4 text-xs leading-relaxed text-slate-400">
-          <p className="mb-1 font-medium text-slate-300">实测提醒（2026-11-23）</p>
+          <p className="mb-1 font-medium text-slate-300">实测提醒（2026-11-23 / 11-28）</p>
           <p>· 一条 5 秒 480p 视频要跑 5–10 分钟，界面显示「生成中」是正常的。</p>
-          <p>· 时长只能是 4–15 的整数；分辨率大小写敏感；模型只有 rsclaw-video-v3。</p>
+          <p>· 时长只能是 4–15 的整数（2K 只收 5/10/15）；分辨率大小写敏感；模型只有 rsclaw-video-v3。</p>
           <p>· 提交时关掉了提示词优化器，英文执行稿逐字送上去。</p>
           <p>· 取消任务能不能免扣费未知，栖枢没有账单接口，只能去后台看。</p>
+          <p>· 生图走 rsclaw-image-v3，1024x1024 low 实测约 2.5 分钟出图；尺寸任意「宽x高」都收。</p>
         </div>
       </div>
     </div>

@@ -20,6 +20,9 @@ pub const MIN_DURATION_SECS: u32 = 4;
 /// 时长上界（含）。
 pub const MAX_DURATION_SECS: u32 = 15;
 
+/// 2K 分辨率只收这几个时长（其他档位是 4–15 连续整数）。
+pub const DURATIONS_FOR_2K: [u32; 3] = [5, 10, 15];
+
 /// 一张图片素材。目前只支持把本地图片编码成 `data_uri` 提交。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageAsset {
@@ -152,6 +155,18 @@ impl VideoRequest {
                 self.duration_secs
             )));
         }
+        // 2K 只收 5 / 10 / 15（官方接口说明 + 兼容接口的 duration 约束一致）
+        if self.resolution == "2k" && !DURATIONS_FOR_2K.contains(&self.duration_secs) {
+            return Err(ValidationError::new(format!(
+                "2K 分辨率的时长只能是 {} 秒之一，收到 {}",
+                DURATIONS_FOR_2K
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+                self.duration_secs
+            )));
+        }
         for (idx, r) in self.references.iter().enumerate() {
             if !["subject", "scene", "style"].contains(&r.role.as_str()) {
                 return Err(ValidationError::new(format!(
@@ -271,5 +286,33 @@ mod tests {
             ..ok_request()
         };
         assert!(r.validate().is_err());
+    }
+
+    #[test]
+    fn two_k_only_accepts_5_10_15_seconds() {
+        for ok in [5u32, 10, 15] {
+            let r = VideoRequest {
+                resolution: "2k".into(),
+                duration_secs: ok,
+                ..ok_request()
+            };
+            assert!(r.validate().is_ok(), "2k {ok}s 应该能过");
+        }
+        for bad in [4u32, 6, 7, 8, 9, 11, 12, 13, 14] {
+            let r = VideoRequest {
+                resolution: "2k".into(),
+                duration_secs: bad,
+                ..ok_request()
+            };
+            let err = r.validate().unwrap_err().to_string();
+            assert!(err.contains("2K"), "bad={bad} err={err}");
+        }
+        // 其他分辨率不受这条限制
+        let r = VideoRequest {
+            resolution: "1080p".into(),
+            duration_secs: 7,
+            ..ok_request()
+        };
+        assert!(r.validate().is_ok());
     }
 }

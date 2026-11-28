@@ -3,7 +3,7 @@
 use manju_service::state::{AppState, Settings};
 use manju_service::utils::{new_id, now_iso};
 use manju_service::worker;
-use schema::models::{Project, Scene, SceneReference, Task, VideoCandidate};
+use schema::models::{Project, Scene, SceneImage, SceneReference, Task, VideoCandidate};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -16,6 +16,7 @@ pub struct SettingsView {
     pub video_generate_audio: bool,
     pub video_concurrency: i64,
     pub poll_interval_secs: i64,
+    pub image_quality: String,
 }
 
 impl SettingsView {
@@ -27,6 +28,7 @@ impl SettingsView {
             video_generate_audio: s.video_generate_audio,
             video_concurrency: s.video_concurrency,
             poll_interval_secs: s.poll_interval_secs,
+            image_quality: s.image_quality.clone(),
         }
     }
 }
@@ -40,6 +42,7 @@ pub struct SettingsInput {
     pub video_generate_audio: bool,
     pub video_concurrency: i64,
     pub poll_interval_secs: i64,
+    pub image_quality: String,
 }
 
 #[tauri::command]
@@ -72,6 +75,10 @@ pub async fn save_settings(
     current.video_generate_audio = settings.video_generate_audio;
     current.video_concurrency = settings.video_concurrency.clamp(1, 8);
     current.poll_interval_secs = settings.poll_interval_secs.clamp(1, 60);
+    // 画质写错就沿用旧的，不要静默改成非法值
+    if qishu_client::IMAGE_QUALITIES.contains(&settings.image_quality.as_str()) {
+        current.image_quality = settings.image_quality.clone();
+    }
 
     // 落库（Key 只在本机数据库里）
     state
@@ -102,6 +109,11 @@ pub async fn save_settings(
     state
         .db
         .set_setting("poll_interval_secs", &current.poll_interval_secs.to_string())
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .db
+        .set_setting("image_quality", &current.image_quality)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -315,6 +327,75 @@ pub async fn cancel_candidate(state: State<'_, AppState>, id: String) -> Result<
 #[tauri::command]
 pub async fn list_tasks(state: State<'_, AppState>) -> Result<Vec<Task>, String> {
     state.db.list_tasks(50).await.map_err(|e| e.to_string())
+}
+
+// ---------- 分镜画面（生图） ----------
+
+/// 提交生图后返回的东西。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GenerateImageResult {
+    pub image_id: String,
+    pub prompt_sent: String,
+    pub size: String,
+    pub quality: String,
+    /// 客户端预估的等待时间（分钟）。实测 1024x1024 low 约 2.5 分钟。
+    pub estimated_minutes: u32,
+}
+
+#[tauri::command]
+pub async fn generate_scene_image(
+    state: State<'_, AppState>,
+    scene_id: String,
+) -> Result<GenerateImageResult, String> {
+    let settings = state.settings_snapshot().await;
+    if settings.qishu_api_key.trim().is_empty() {
+        return Err("还没填栖枢 API Key，先去设置里填".into());
+    }
+    let (request, prompt) = worker::build_image_request(&state, &scene_id).await?;
+    request.validate().map_err(|e| e.to_string())?;
+
+    let image_id = worker::create_pending_image(
+        &state,
+        &scene_id,
+        &prompt,
+        &request.size,
+        &request.quality,
+    )
+    .await?;
+    Ok(GenerateImageResult {
+        image_id,
+        prompt_sent: prompt,
+        size: request.size,
+        quality: request.quality,
+        estimated_minutes: 3,
+    })
+}
+
+#[tauri::command]
+pub async fn list_scene_images(
+    state: State<'_, AppState>,
+    scene_id: String,
+) -> Result<Vec<SceneImage>, String> {
+    state.db.list_images(&scene_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn select_scene_image(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.select_image(&id, &now_iso()).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_scene_image(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    worker::cancel_image(&state, &id).await
+}
+
+/// 把选定的画面加成该分镜的参考图（这样它就能喂给视频生成）。
+#[tauri::command]
+pub async fn use_scene_image_as_reference(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SceneReference, String> {
+    worker::use_image_as_reference(&state, &id).await
 }
 
 // ---------- 合成 ----------

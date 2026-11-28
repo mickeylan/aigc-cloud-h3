@@ -105,7 +105,79 @@ pub async fn tick(state: &AppState, sink: Option<&dyn EventSink>) -> Vec<String>
         }
     }
 
+    // 分镜画面（生图）走同一套「提交 → 轮询 → 下载」流程
+    let images = match state.db.list_active_images().await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("读画面列表失败：{e}");
+            Vec::new()
+        }
+    };
+    for image in images {
+        match tick_image(state, &client, &image.id, &image.scene_id).await {
+            Ok(Some(msg)) => actions.push(msg),
+            Ok(None) => {}
+            Err(e) => {
+                actions.push(format!("画面处理失败：{e}"));
+                let _ = state.db.fail_image(&image.id, &e.to_string(), &now_iso()).await;
+            }
+        }
+        if let Some(sink) = sink {
+            sink.emit(
+                EVENT_TASK_UPDATE,
+                serde_json::json!({ "scene_id": image.scene_id }),
+            );
+        }
+    }
+
     actions
+}
+
+/// 推进一张画面：没提交就提交，提交了就轮询，完成了就下载落盘。
+///
+/// 返回 `Ok(None)` 表示「还在跑，等下一轮」。
+async fn tick_image(
+    state: &AppState,
+    client: &QishuClient,
+    image_id: &str,
+    scene_id: &str,
+) -> Result<Option<String>, String> {
+    let image = state.db.get_image(image_id).await.map_err(|e| e.to_string())?;
+
+    let Some(job_id) = image.provider_job_id.clone() else {
+        let job_id = submit_image(state, client, image_id, scene_id).await?;
+        return Ok(Some(format!("画面已提交 {job_id}")));
+    };
+
+    let job = client.poll(&job_id).await.map_err(|e| e.to_string())?;
+    match job.state() {
+        JobState::Completed => {
+            let url = image
+                .image_url
+                .clone()
+                .or_else(|| job.output_url().map(|s| s.to_string()))
+                .ok_or_else(|| format!("任务 {job_id} 完成但没有图片地址"))?;
+            let msg = download_image(state, client, image_id, scene_id, &url).await?;
+            Ok(Some(msg))
+        }
+        JobState::Failed => {
+            state
+                .db
+                .fail_image(image_id, "云端生成失败", &now_iso())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Some(format!("画面任务 {job_id} 失败")))
+        }
+        JobState::Cancelled => {
+            state
+                .db
+                .cancel_image(image_id, &now_iso())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Some(format!("画面任务 {job_id} 已取消")))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// 组装一个分镜的栖枢请求（不提交）。
@@ -235,6 +307,191 @@ async fn download_candidate(
         .await
         .map_err(|e| e.to_string())?;
     Ok(format!("成片已落盘 {}", path.display()))
+}
+
+// ---------------- 分镜画面（生图） ----------------
+
+/// 组装一个分镜的栖枢生图请求（不提交）。
+///
+/// 文生图模型是中文友好的，所以用中文提示词；英文执行稿是给视频模型用的。
+pub async fn build_image_request(
+    state: &AppState,
+    scene_id: &str,
+) -> Result<(qishu_client::ImageRequest, String), String> {
+    let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
+    let project = state
+        .db
+        .get_project(&scene.project_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let settings = state.settings_snapshot().await;
+
+    let mut prompt = scene.prompt_zh.trim().to_string();
+    if prompt.is_empty() {
+        prompt = scene.prompt_en.trim().to_string();
+    }
+    if prompt.is_empty() {
+        return Err("分镜还没有提示词，先填中文提示词".into());
+    }
+
+    let request = manju_core::to_qishu_image_request(
+        &prompt,
+        &project.aspect_ratio,
+        &settings.image_quality,
+    );
+    let sent = request.prompt.clone();
+    Ok((request, sent))
+}
+
+/// 提交一个分镜的画面生成。幂等键用画面 id，重试不会重复建任务。
+pub async fn submit_image(
+    state: &AppState,
+    client: &QishuClient,
+    image_id: &str,
+    scene_id: &str,
+) -> Result<String, String> {
+    let (request, _) = build_image_request(state, scene_id).await?;
+    let submission = client
+        .submit_image(&request, Some(image_id))
+        .await
+        .map_err(|e| e.to_string())?;
+    let job_id = submission
+        .job_id()
+        .ok_or_else(|| "栖枢没有返回任务 id".to_string())?
+        .to_string();
+    state
+        .db
+        .update_image_job(
+            image_id,
+            &job_id,
+            submission.image_url(),
+            &now_iso(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(job_id)
+}
+
+/// 下载画面并落盘。
+///
+/// 实测：图片生成期间 GET 图片地址返回 409，那表示「还没好」，不是失败，
+/// 所以这里直接返回错误让上层保持 running，下一轮再试。
+async fn download_image(
+    state: &AppState,
+    client: &QishuClient,
+    image_id: &str,
+    scene_id: &str,
+    url: &str,
+) -> Result<String, String> {
+    let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
+    let project = state
+        .db
+        .get_project(&scene.project_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dir = state
+        .data_dir
+        .join("projects")
+        .join(&project.id)
+        .join("images");
+    let path: PathBuf = dir.join(format!("{image_id}.png"));
+    client
+        .download_image(url, &path)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (width, height) = image_size(&path);
+    state
+        .db
+        .complete_image(
+            image_id,
+            &path.to_string_lossy(),
+            width,
+            height,
+            &now_iso(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("画面已落盘 {}", path.display()))
+}
+
+/// 读 PNG 尺寸。读不出来就按 0 记，不影响主流程。
+fn image_size(path: &std::path::Path) -> (i64, i64) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (0, 0);
+    };
+    if bytes.len() < 24 || &bytes[1..4] != b"PNG" {
+        return (0, 0);
+    }
+    // PNG 的 IHDR：宽高在第 16–24 字节，大端 u32
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w as i64, h as i64)
+}
+
+/// 造一个画面记录（提交前先落库，方便界面显示「排队中」）。
+pub async fn create_pending_image(
+    state: &AppState,
+    scene_id: &str,
+    prompt_sent: &str,
+    size: &str,
+    quality: &str,
+) -> Result<String, String> {
+    let id = new_id();
+    state
+        .db
+        .create_image(&id, scene_id, "qishu", prompt_sent, size, quality, &now_iso())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// 取消一张画面对应的云端任务。
+pub async fn cancel_image(state: &AppState, image_id: &str) -> Result<(), String> {
+    let image = state.db.get_image(image_id).await.map_err(|e| e.to_string())?;
+    if let Some(job_id) = image.provider_job_id {
+        let settings = state.settings_snapshot().await;
+        if let Ok(client) = QishuClient::new(&settings.qishu_base_url, &settings.qishu_api_key) {
+            let _ = client.cancel(&job_id).await;
+        }
+    }
+    state
+        .db
+        .cancel_image(image_id, &now_iso())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 把一张已完成的画面加成该分镜的参考图，这样它就能喂给视频生成。
+///
+/// 角色是 `scene`（场景/环境参考），排在其它参考图后面；
+/// 具体编号由 `manju_core::number_references` 在提交前统一排。
+pub async fn use_image_as_reference(
+    state: &AppState,
+    image_id: &str,
+) -> Result<schema::models::SceneReference, String> {
+    let image = state.db.get_image(image_id).await.map_err(|e| e.to_string())?;
+    let path = image
+        .file_path
+        .clone()
+        .ok_or_else(|| "这张画面还没生成完".to_string())?;
+    if !std::path::Path::new(&path).exists() {
+        return Err(format!("画面文件不存在：{path}"));
+    }
+    let ref_row = state
+        .db
+        .add_reference(
+            &crate::utils::new_id(),
+            &image.scene_id,
+            "scene",
+            &path,
+            "分镜画面",
+            &crate::utils::now_iso(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ref_row)
 }
 
 /// 常驻循环。

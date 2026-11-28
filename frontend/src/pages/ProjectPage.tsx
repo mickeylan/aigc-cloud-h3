@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, fileSrc, type Scene, type SceneReference, type VideoCandidate } from "../api";
+import { api, fileSrc, type Scene, type SceneImage, type SceneReference, type VideoCandidate } from "../api";
 
 const ROLES: { value: string; label: string; hint: string }[] = [
   { value: "subject", label: "角色", hint: "角色标准像，提示词里用 <Subject N> 指代" },
@@ -176,6 +176,7 @@ function SceneDetail({
   const [duration, setDuration] = useState(scene.duration_secs);
   const [refs, setRefs] = useState<SceneReference[]>([]);
   const [candidates, setCandidates] = useState<VideoCandidate[]>([]);
+  const [images, setImages] = useState<SceneImage[]>([]);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -200,18 +201,30 @@ function SceneDetail({
     }
   }, [scene.id, onError]);
 
+  const loadImages = useCallback(async () => {
+    try {
+      setImages(await api.listSceneImages(scene.id));
+    } catch (e) {
+      onError(String(e));
+    }
+  }, [scene.id, onError]);
+
   useEffect(() => {
     void loadRefs();
     void loadCandidates();
-  }, [loadRefs, loadCandidates]);
+    void loadImages();
+  }, [loadRefs, loadCandidates, loadImages]);
 
   // 生成中就定时刷候选
   const polling = useRef<number | null>(null);
   useEffect(() => {
-    const running = candidates.some((c) => c.status === "pending" || c.status === "running");
+    const running =
+      candidates.some((c) => c.status === "pending" || c.status === "running") ||
+      images.some((i) => i.status === "pending" || i.status === "running");
     if (running && polling.current == null) {
       polling.current = window.setInterval(() => {
         void loadCandidates();
+        void loadImages();
         void onChanged();
       }, 4000);
     } else if (!running && polling.current != null) {
@@ -224,7 +237,7 @@ function SceneDetail({
         polling.current = null;
       }
     };
-  }, [candidates, loadCandidates, onChanged]);
+  }, [candidates, images, loadCandidates, loadImages, onChanged]);
 
   const save = async () => {
     setBusy(true);
@@ -294,6 +307,53 @@ function SceneDetail({
     }
   };
 
+  const generateImage = async () => {
+    setBusy(true);
+    onNotice("");
+    try {
+      const r = await api.generateSceneImage(scene.id);
+      await loadImages();
+      onNotice(
+        `已提交生图（${r.size} / ${r.quality}），栖枢大约 2–3 分钟出图。
+` +
+          `实际提交的提示词：
+${r.prompt_sent}`,
+      );
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectImage = async (id: string) => {
+    try {
+      await api.selectSceneImage(id);
+      await loadImages();
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+
+  const useImageAsRef = async (id: string) => {
+    try {
+      await api.useSceneImageAsReference(id);
+      await loadRefs();
+      onNotice("已把这张画面加成参考图（场景参考）。");
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+
+  const cancelImage = async (id: string) => {
+    try {
+      await api.cancelSceneImage(id);
+      await loadImages();
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+
   const select = async (id: string) => {
     try {
       await api.selectCandidate(id);
@@ -360,12 +420,16 @@ function SceneDetail({
           <button className="btn" disabled={busy} onClick={() => void save()}>
             保存
           </button>
+          <button className="btn" disabled={busy} onClick={() => void generateImage()}>
+            生成分镜画面
+          </button>
           <button className="btn btn-primary" disabled={busy} onClick={() => void generate()}>
             生成视频
           </button>
         </div>
         <p className="text-xs text-slate-500">
-          栖枢时长只收 4–15 的整数；提示词优化器已关掉，英文执行稿会一字不差送上去。
+          栖枢时长只收 4–15 的整数（2K 只收 5/10/15）；提示词优化器已关掉，英文执行稿会一字不差送上去。
+          生图用中文提示词，模型 rsclaw-image-v3。
         </p>
       </div>
 
@@ -420,6 +484,103 @@ function SceneDetail({
             </button>
           ))}
         </div>
+      </div>
+
+      {/* 分镜画面（生图） */}
+      <div className="card">
+        <div className="mb-2 flex items-center">
+          <span className="text-sm font-medium text-slate-200">分镜画面</span>
+          <span className="ml-2 text-xs text-slate-500">
+            栖枢文生图出的分镜草图，可以加成参考图喂给视频
+          </span>
+        </div>
+        {images.length === 0 ? (
+          <div className="text-xs text-slate-500">
+            还没有画面。填好中文提示词后点「生成分镜画面」。
+          </div>
+        ) : (
+          <ul className="space-y-2">
+            {images.map((im) => (
+              <li
+                key={im.id}
+                className="flex items-start gap-3 rounded border border-ink-600 p-2"
+              >
+                <div className="w-28 shrink-0">
+                  {im.file_path ? (
+                    <img
+                      src={fileSrc(im.file_path)}
+                      alt="分镜画面"
+                      className="w-full rounded bg-ink-700"
+                    />
+                  ) : (
+                    <div className="flex h-16 items-center justify-center rounded bg-ink-700 text-[10px] text-slate-500">
+                      {im.status === "failed" ? "失败" : "生成中…"}
+                    </div>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1 text-xs text-slate-400">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`rounded px-1.5 py-0.5 ${
+                        im.status === "completed"
+                          ? "bg-emerald-950 text-emerald-300"
+                          : im.status === "failed"
+                            ? "bg-rose-950 text-rose-300"
+                            : "bg-amber-950 text-amber-300"
+                      }`}
+                    >
+                      {im.status}
+                    </span>
+                    {im.selected === 1 && (
+                      <span className="rounded bg-accent-soft px-1.5 py-0.5 text-accent">
+                        已选定
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1">
+                    {im.size ?? "—"} · {im.quality ?? "—"}
+                    {im.width ? ` · ${im.width}×${im.height}` : ""}
+                  </div>
+                  {im.prompt_sent && (
+                    <div className="mt-0.5 line-clamp-2 text-slate-500">{im.prompt_sent}</div>
+                  )}
+                  {im.provider_job_id && (
+                    <div className="mt-0.5 break-all font-mono text-[10px] text-slate-600">
+                      {im.provider_job_id}
+                    </div>
+                  )}
+                  {im.error && <div className="mt-1 text-rose-300">{im.error}</div>}
+                </div>
+                <div className="flex shrink-0 flex-col gap-1">
+                  {im.status === "completed" && im.selected !== 1 && (
+                    <button
+                      className="btn px-2 py-0.5 text-xs"
+                      onClick={() => void selectImage(im.id)}
+                    >
+                      选它
+                    </button>
+                  )}
+                  {im.status === "completed" && (
+                    <button
+                      className="btn px-2 py-0.5 text-xs"
+                      onClick={() => void useImageAsRef(im.id)}
+                    >
+                      作参考图
+                    </button>
+                  )}
+                  {(im.status === "pending" || im.status === "running") && (
+                    <button
+                      className="btn btn-danger px-2 py-0.0.5 text-xs"
+                      onClick={() => void cancelImage(im.id)}
+                    >
+                      取消
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
 
       {/* 候选 */}
