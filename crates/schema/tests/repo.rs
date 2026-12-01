@@ -240,7 +240,7 @@ async fn old_v2_database_is_upgraded_once() {
     }
 
     let db = Db::open(&path).await.unwrap();
-    assert_eq!(db.schema_version().await.unwrap(), 3);
+    assert_eq!(db.schema_version().await.unwrap(), 4);
     let scene = db.get_scene("s1").await.unwrap();
     assert_eq!(scene.prompt_zh, "老提示词");
     assert_eq!(scene.image_prompt, "");
@@ -249,7 +249,7 @@ async fn old_v2_database_is_upgraded_once() {
 
     // 再开一次：ALTER TABLE 不能重跑，否则会报 duplicate column
     let db = Db::open(&path).await.unwrap();
-    assert_eq!(db.schema_version().await.unwrap(), 3);
+    assert_eq!(db.schema_version().await.unwrap(), 4);
     assert_eq!(db.list_scenes("p1").await.unwrap().len(), 1);
 }
 
@@ -429,4 +429,42 @@ async fn portrait_sync_puts_visible_characters_first() {
     db.delete_character("b").await.unwrap();
     let refs = db.list_references("s1").await.unwrap();
     assert_eq!(refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["天台"]);
+}
+
+#[tokio::test]
+async fn location_image_attaches_to_scenes_with_same_location() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "9:16", &now()).await.unwrap();
+    db.create_character(&character("a", "阿甲"), &now()).await.unwrap();
+    let e1 = db.upsert_episode("e1", "p1", 1, "一", "", "", 60, 10, &now()).await.unwrap();
+    let mut s1 = draft("s1", "镜一", &[("a", "visible")]);
+    s1.location = "天台".into();
+    let mut s2 = draft("s2", "镜二", &[]);
+    s2.location = "楼道".into();
+    db.replace_episode_scenes(&e1, "", "", &[s1, s2], &now()).await.unwrap();
+    db.add_reference("manual", "s1", "style", "/c/style.png", "手动画风", &now()).await.unwrap();
+
+    let loc = db.upsert_location("p1", "天台", "夜里的天台", &now()).await.unwrap();
+    // 同名再写不覆盖已有描述
+    assert_eq!(db.upsert_location("p1", "天台", "别的", &now()).await.unwrap().description, "夜里的天台");
+    db.create_location_image("li1", &loc.id, "qishu", "p", "1344x768", "low", &now()).await.unwrap();
+    db.complete_location_image("li1", "C:/roof.png", 1344, 768, &now()).await.unwrap();
+    db.select_location_image("li1", &now()).await.unwrap();
+    assert_eq!(db.get_location(&loc.id).await.unwrap().selected_image_id.as_deref(), Some("li1"));
+
+    db.sync_character_references("a", Some("C:/a.png"), "阿甲 标准像", &now()).await.unwrap();
+    let affected = db.sync_location_references(&loc.id, Some("C:/roof.png"), &now()).await.unwrap();
+    assert_eq!(affected, vec!["s1".to_string()]);
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["阿甲 标准像", "天台", "手动画风"]);
+    assert_eq!(refs[1].role, "scene");
+    assert_eq!(refs[1].location_id.as_deref(), Some(loc.id.as_str()));
+    assert!(db.list_references("s2").await.unwrap().is_empty());
+
+    // 重新同步不重复挂；撤掉只删自动空镜
+    db.sync_location_references(&loc.id, Some("C:/roof2.png"), &now()).await.unwrap();
+    assert_eq!(db.list_references("s1").await.unwrap().len(), 3);
+    db.sync_location_references(&loc.id, None, &now()).await.unwrap();
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["阿甲 标准像", "手动画风"]);
 }

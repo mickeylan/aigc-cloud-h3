@@ -200,4 +200,40 @@ pub const VERSIONED_MIGRATIONS: &[(i64, &str)] = &[
     ALTER TABLE scene_references ADD COLUMN character_id TEXT REFERENCES characters(id) ON DELETE CASCADE;
     "#,
     ),
+    // v4：场景（地点）资产 + 空镜候选。地点名与 scenes.location 严格相等即绑定（旧仓库同）
+    (
+        4,
+        r#"
+    CREATE TABLE IF NOT EXISTS locations (
+        id                TEXT PRIMARY KEY,
+        project_id        TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name              TEXT NOT NULL,
+        description       TEXT NOT NULL DEFAULT '',
+        selected_image_id TEXT,
+        created_at        TEXT NOT NULL,
+        updated_at        TEXT NOT NULL,
+        UNIQUE (project_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS location_images (
+        id              TEXT PRIMARY KEY,
+        location_id     TEXT NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+        provider        TEXT NOT NULL DEFAULT 'qishu',
+        provider_job_id TEXT,
+        image_url       TEXT,
+        file_path       TEXT,
+        status          TEXT NOT NULL DEFAULT 'pending',
+        error           TEXT,
+        prompt_sent     TEXT,
+        size            TEXT,
+        quality         TEXT,
+        width           INTEGER,
+        height          INTEGER,
+        selected        INTEGER NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_location_images ON location_images(location_id, created_at);
+    ALTER TABLE scene_references ADD COLUMN location_id TEXT REFERENCES locations(id) ON DELETE CASCADE;
+    "#,
+    ),
 ];

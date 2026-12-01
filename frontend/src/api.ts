@@ -41,7 +41,23 @@ export interface SceneReference {
   created_at: string;
   /** 自动挂上的角色标准像才有 */
   character_id: string | null;
+  /** 自动挂上的场景空镜才有 */
+  location_id: string | null;
 }
+
+/** 场景（地点）资产：名称与分镜「地点」严格相等即绑定 */
+export interface Location {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  selected_image_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 场景空镜候选（同标准像候选） */
+export type LocationImage = Omit<SceneImage, "scene_id"> & { location_id: string };
 
 /** 视频候选 */
 export interface VideoCandidate {
@@ -275,6 +291,17 @@ export const api = {
   cancelCharacterImage: (id: string) => invoke<void>("cancel_character_image", { id }),
   listSceneCharacters: (sceneId: string) =>
     invoke<SceneCharacter[]>("list_scene_characters", { sceneId }),
+
+  listLocations: (projectId: string) => invoke<Location[]>("list_locations", { projectId }),
+  updateLocationDescription: (id: string, description: string) =>
+    invoke<void>("update_location_description", { id, description }),
+  generateLocationImage: (id: string) => invoke<string>("generate_location_image", { id }),
+  listLocationImages: (locationId: string) =>
+    invoke<LocationImage[]>("list_location_images", { locationId }),
+  selectLocationImage: (id: string) => invoke<number>("select_location_image", { id }),
+  cancelLocationImage: (id: string) => invoke<void>("cancel_location_image", { id }),
+  redesignSceneImagePrompt: (sceneId: string) =>
+    invoke<string>("redesign_scene_image_prompt", { sceneId }),
 };
 
 /** 本地文件路径转成能播放/显示的 URL。 */

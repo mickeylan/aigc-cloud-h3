@@ -201,6 +201,42 @@ pub struct SceneReference {
     pub created_at: String,
     /// 自动挂上的角色标准像指向角色；手动参考图为 `None`。
     pub character_id: Option<String>,
+    /// 自动挂上的场景空镜指向地点；手动参考图为 `None`。
+    #[sqlx(default)]
+    pub location_id: Option<String>,
+}
+
+/// 场景（地点）资产。名称来自创作方案 `locations`，与 `scenes.location` 严格相等即绑定。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Location {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub description: String,
+    pub selected_image_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 场景空镜候选，与 [`CharacterImage`] 同构。
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct LocationImage {
+    pub id: String,
+    pub location_id: String,
+    pub provider: String,
+    pub provider_job_id: Option<String>,
+    pub image_url: Option<String>,
+    pub file_path: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub prompt_sent: Option<String>,
+    pub size: Option<String>,
+    pub quality: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub selected: i64,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 impl SceneReference {

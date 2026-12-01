@@ -117,6 +117,13 @@ pub fn run() {
             commands::select_character_image,
             commands::cancel_character_image,
             commands::list_scene_characters,
+            commands::list_locations,
+            commands::update_location_description,
+            commands::generate_location_image,
+            commands::list_location_images,
+            commands::select_location_image,
+            commands::cancel_location_image,
+            commands::redesign_scene_image_prompt,
         ])
         .run(tauri::generate_context!())
         .expect("启动漫剧客户端失败");

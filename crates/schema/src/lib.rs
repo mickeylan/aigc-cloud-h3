@@ -10,8 +10,8 @@ use sqlx::SqlitePool;
 
 use crate::migrations::{MIGRATIONS, VERSIONED_MIGRATIONS};
 use crate::models::{
-    Character, CharacterImage, Episode, Project, ProjectPlan, Scene, SceneCharacter, SceneDraft,
-    SceneImage, SceneReference, Task, VideoCandidate,
+    Character, CharacterImage, Episode, Location, LocationImage, Project, ProjectPlan, Scene, SceneCharacter,
+    SceneDraft, SceneImage, SceneReference, Task, VideoCandidate,
 };
 
 /// 数据层错误。
@@ -228,6 +228,16 @@ impl Db {
         Ok(())
     }
 
+    pub async fn update_scene_image_prompt(&self, id: &str, image_prompt: &str, now: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE scenes SET image_prompt = ?, updated_at = ? WHERE id = ?")
+            .bind(image_prompt)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn update_scene_title(&self, id: &str, title: &str, now: &str) -> Result<(), DbError> {
         sqlx::query("UPDATE scenes SET title = ?, updated_at = ? WHERE id = ?")
             .bind(title)
@@ -320,6 +330,7 @@ impl Db {
             label: label.into(),
             created_at: now.into(),
             character_id: None,
+            location_id: None,
         })
     }
 
@@ -1246,23 +1257,220 @@ impl Db {
         }
 
         for scene_id in &affected {
-            let ids: Vec<String> = sqlx::query_scalar(
-                "SELECT r.id FROM scene_references r
-                 LEFT JOIN scene_characters sc
-                   ON sc.scene_id = r.scene_id AND sc.character_id = r.character_id AND sc.kind = 'visible'
-                 WHERE r.scene_id = ?
-                 ORDER BY (r.character_id IS NULL), sc.ord, r.ord",
-            )
-            .bind(scene_id)
-            .fetch_all(&mut *tx)
+            reorder_references(&mut tx, scene_id).await?;
+        }
+        tx.commit().await?;
+        Ok(affected)
+    }
+
+    // ---------- 场景（地点）资产与空镜 ----------
+
+    /// 按名字建地点；已有同名的只在描述为空时补描述（不覆盖人工改过的）。
+    pub async fn upsert_location(&self, project_id: &str, name: &str, description: &str, now: &str) -> Result<Location, DbError> {
+        sqlx::query(
+            "INSERT INTO locations (id, project_id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(project_id, name) DO UPDATE SET
+               description = CASE WHEN locations.description = '' THEN excluded.description ELSE locations.description END",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(project_id)
+        .bind(name)
+        .bind(description)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(sqlx::query_as::<_, Location>("SELECT * FROM locations WHERE project_id = ? AND name = ?")
+            .bind(project_id)
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub async fn list_locations(&self, project_id: &str) -> Result<Vec<Location>, DbError> {
+        Ok(sqlx::query_as::<_, Location>("SELECT * FROM locations WHERE project_id = ? ORDER BY created_at, name")
+            .bind(project_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn get_location(&self, id: &str) -> Result<Location, DbError> {
+        sqlx::query_as::<_, Location>("SELECT * FROM locations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("场景 {id}")))
+    }
+
+    pub async fn update_location_description(&self, id: &str, description: &str, now: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE locations SET description = ?, updated_at = ? WHERE id = ?")
+            .bind(description)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
             .await?;
-            for (idx, id) in ids.iter().enumerate() {
-                sqlx::query("UPDATE scene_references SET ord = ? WHERE id = ?")
-                    .bind(idx as i64)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+        Ok(())
+    }
+
+    pub async fn list_location_images(&self, location_id: &str) -> Result<Vec<LocationImage>, DbError> {
+        Ok(sqlx::query_as::<_, LocationImage>("SELECT * FROM location_images WHERE location_id = ? ORDER BY created_at")
+            .bind(location_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn get_location_image(&self, id: &str) -> Result<LocationImage, DbError> {
+        sqlx::query_as::<_, LocationImage>("SELECT * FROM location_images WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("场景空镜 {id}")))
+    }
+
+    pub async fn create_location_image(
+        &self,
+        id: &str,
+        location_id: &str,
+        provider: &str,
+        prompt_sent: &str,
+        size: &str,
+        quality: &str,
+        now: &str,
+    ) -> Result<LocationImage, DbError> {
+        sqlx::query(
+            "INSERT INTO location_images (id, location_id, provider, status, prompt_sent, size, quality, selected, created_at, updated_at)
+             VALUES (?, ?, ?, 'pending', ?, ?, ?, 0, ?, ?)",
+        )
+        .bind(id)
+        .bind(location_id)
+        .bind(provider)
+        .bind(prompt_sent)
+        .bind(size)
+        .bind(quality)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        self.get_location_image(id).await
+    }
+
+    pub async fn update_location_image_job(&self, id: &str, provider_job_id: &str, image_url: Option<&str>, now: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE location_images SET provider_job_id = ?, image_url = ?, status = 'running', updated_at = ? WHERE id = ?")
+            .bind(provider_job_id)
+            .bind(image_url)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn complete_location_image(&self, id: &str, file_path: &str, width: i64, height: i64, now: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE location_images SET status = 'completed', file_path = ?, width = ?, height = ?, error = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(file_path)
+        .bind(width)
+        .bind(height)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn fail_location_image(&self, id: &str, error: &str, now: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE location_images SET status = 'failed', error = ?, updated_at = ? WHERE id = ?")
+            .bind(error)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_location_image(&self, id: &str, now: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE location_images SET status = 'cancelled', updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 选定一张空镜：同一地点只允许一个 `selected = 1`，并写回 `locations.selected_image_id`。
+    pub async fn select_location_image(&self, id: &str, now: &str) -> Result<(), DbError> {
+        let image = self.get_location_image(id).await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE location_images SET selected = (id = ?), updated_at = ? WHERE location_id = ?")
+            .bind(id)
+            .bind(now)
+            .bind(&image.location_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE locations SET selected_image_id = ?, updated_at = ? WHERE id = ?")
+            .bind(id)
+            .bind(now)
+            .bind(&image.location_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_active_location_images(&self) -> Result<Vec<LocationImage>, DbError> {
+        Ok(sqlx::query_as::<_, LocationImage>(
+            "SELECT * FROM location_images WHERE status IN ('pending','running') ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// 把选定的空镜挂到地点名严格相等的每一镜（`scene` 角色，标签就是地点名）。
+    /// 先删这个地点所有自动挂的，再按「角色标准像 → 场景空镜 → 手动」重排。返回受影响的分镜 id。
+    pub async fn sync_location_references(
+        &self,
+        location_id: &str,
+        file_path: Option<&str>,
+        now: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let location = self.get_location(location_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let mut affected: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT scene_id FROM scene_references WHERE location_id = ?")
+                .bind(location_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query("DELETE FROM scene_references WHERE location_id = ?")
+            .bind(location_id)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(path) = file_path {
+            let scenes: Vec<String> = sqlx::query_scalar("SELECT id FROM scenes WHERE project_id = ? AND location = ?")
+                .bind(&location.project_id)
+                .bind(&location.name)
+                .fetch_all(&mut *tx)
+                .await?;
+            for scene_id in scenes {
+                sqlx::query(
+                    "INSERT INTO scene_references (id, scene_id, ord, role, file_path, label, created_at, location_id)
+                     VALUES (?, ?, 1000000, 'scene', ?, ?, ?, ?)",
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&scene_id)
+                .bind(path)
+                .bind(&location.name)
+                .bind(now)
+                .bind(location_id)
+                .execute(&mut *tx)
+                .await?;
+                if !affected.contains(&scene_id) {
+                    affected.push(scene_id);
+                }
             }
+        }
+        for scene_id in &affected {
+            reorder_references(&mut tx, scene_id).await?;
         }
         tx.commit().await?;
         Ok(affected)
@@ -1294,4 +1502,26 @@ impl Db {
             .fetch_all(&self.pool)
             .await?)
     }
+}
+
+/// 一镜的参考图重排：自动标准像按出场顺序最前，场景空镜其次，手动参考图保持原相对顺序在后。
+async fn reorder_references(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, scene_id: &str) -> Result<(), DbError> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT r.id FROM scene_references r
+         LEFT JOIN scene_characters sc
+           ON sc.scene_id = r.scene_id AND sc.character_id = r.character_id AND sc.kind = 'visible'
+         WHERE r.scene_id = ?
+         ORDER BY (r.character_id IS NULL), (r.location_id IS NULL), sc.ord, r.ord",
+    )
+    .bind(scene_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (idx, id) in ids.iter().enumerate() {
+        sqlx::query("UPDATE scene_references SET ord = ? WHERE id = ?")
+            .bind(idx as i64)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }

@@ -113,6 +113,16 @@ pub struct Plan {
     pub logline: String,
     pub characters: Vec<PlanCharacter>,
     pub episodes: Vec<PlanEpisode>,
+    pub locations: Vec<PlanAsset>,
+    pub props: Vec<PlanAsset>,
+}
+
+/// 方案里的主要场景（地点）或关键道具。分镜 `location` / `props` 与名称严格相等即绑定。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanAsset {
+    pub name: String,
+    pub description: String,
 }
 
 /// 剧本里的一句对白。
@@ -511,233 +521,6 @@ pub fn scene_cast(scene: &ScriptScene) -> Vec<(String, &'static str)> {
     out
 }
 
-// ---------------- 视频提示词里的对白 ----------------
-
-/// 视频里不要字幕和任何画面文字。实测压不住：老仓库 3 镜里仍有 2 镜烧了中文字幕，先留着这句。
-const NO_ON_SCREEN_TEXT: &str = "No subtitles, captions, speaker labels, or any other on-screen text.";
-const SOUNDSCAPE_WITH_SPEECH: &str = "Only natural location ambience and physically motivated diegetic action sounds are present. Structured speech appears only in the <d> lines above; no additional speech, voices, narration, singing, humming, or music.";
-const SOUNDSCAPE_SILENT: &str = "Only natural location ambience and physically motivated diegetic action sounds are present. No dialogue, human voice, narration, singing, humming, or music.";
-
-/// 把结构化对白按旧仓库的 H3 语法拼进视频提示词，让视频模型自带的音轨把台词说出来（不另做配音）。
-///
-/// 照旧仓库 `renderStructuredDialogue` / `stripStructuredDialogueFromAction`：
-/// - 台词字节只来自 `dialogues`；`content` 里原样写着的台词先删掉，统一写成
-///   `X (S1) says: <d>[Chinese] …</d>.`。实测用中文「老板开口说：“…”」，模型会把「老板开口说」也念出来。
-/// - 同一说话人同一个 `(Sn)`，旁白共用一个；内心独白和旁白嘴唇不动。
-/// - 末尾写死声音约束和「不要字幕」。
-pub fn video_prompt(content: &str, dialogues: &[Dialogue]) -> String {
-    let clean = |t: &str| t.trim().trim_matches(|c| matches!(c, '“' | '”' | '"' | '「' | '」')).trim().to_string();
-    let spoken: Vec<(&Dialogue, String)> =
-        dialogues.iter().map(|d| (d, clean(&d.text))).filter(|(_, t)| !t.is_empty()).collect();
-
-    // 台词连同前面的冒号一起删：实测留下「高声下令：」，模型会把后面的动作描写当台词念出来
-    let mut body = content.trim().to_string();
-    for (_, text) in &spoken {
-        for colon in ["：", ":", ""] {
-            for (l, r) in [("“", "”"), ("「", "」"), ("\"", "\""), ("", "")] {
-                body = body.replace(&format!("{colon}{l}{text}{r}"), "。");
-            }
-        }
-    }
-    // 一对引号里有好几句台词时，逐句删完会剩「：“。”」这种空壳
-    let mut body = strip_empty_quotes(&body);
-    for (from, to) in [("。。", "。"), ("。，", "。"), ("，。", "。")] {
-        while body.contains(from) {
-            body = body.replace(from, to);
-        }
-    }
-    let body = body
-        .lines()
-        .map(str::trim)
-        .filter(|l| !is_dialogue_residue(l, &spoken))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = visualise_speech(&body, !spoken.is_empty());
-
-    let mut ids: Vec<String> = Vec::new();
-    let mut lines = Vec::new();
-    for (d, text) in &spoken {
-        let narration = d.speech_type == "narration";
-        let who = if narration { "__narrator__" } else { d.character.trim() };
-        let who = if who.is_empty() { "角色" } else { who };
-        let n = match ids.iter().position(|w| w == who) {
-            Some(i) => i + 1,
-            None => {
-                ids.push(who.to_string());
-                ids.len()
-            }
-        };
-        lines.push(match d.speech_type.as_str() {
-            "narration" => format!(
-                "Audio-only narration track (S{n}) says: <d>[Chinese] {text}</d>. Visible action continues independently of the audio narration."
-            ),
-            "monologue" => format!(
-                "{who} (S{n}) delivers an internal monologue: <d>[Chinese] {text}</d> while their lips remain completely closed."
-            ),
-            "offscreen_dialogue" => {
-                format!("{who} (S{n}) says in a clearly identified off-screen voice: <d>[Chinese] {text}</d>.")
-            }
-            _ => format!("{who} (S{n}) says: <d>[Chinese] {text}</d>."),
-        });
-    }
-
-    let soundscape = if lines.is_empty() { SOUNDSCAPE_SILENT } else { SOUNDSCAPE_WITH_SPEECH };
-    let mut parts = vec![body];
-    parts.extend(lines);
-    parts.push(format!("{soundscape} {NO_ON_SCREEN_TEXT}"));
-    parts.retain(|p| !p.is_empty());
-    parts.join("\n")
-}
-
-/// 把只剩标点的引号对（连同前面的冒号）换成「。」：`应道：“。”说完` → `应道。说完`。
-fn strip_empty_quotes(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<char> = Vec::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let close = match chars[i] {
-            '“' => Some('”'),
-            '「' => Some('」'),
-            '"' => Some('"'),
-            _ => None,
-        };
-        if let Some(close) = close {
-            if let Some(len) = chars[i + 1..].iter().position(|&c| c == close) {
-                let inner = &chars[i + 1..i + 1 + len];
-                if inner.iter().all(|c| c.is_whitespace() || "。，、！？；…!?,.".contains(*c)) {
-                    while matches!(out.last(), Some('：' | ':' | ' ')) {
-                        out.pop();
-                    }
-                    out.push('。');
-                    i += len + 2;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out.into_iter().collect()
-}
-
-const LIPS_MOVING: &str = "唇部自然开合";
-const LIPS_CLOSED: &str = "唇部保持闭合";
-const LIPS_STOP: &str = "唇部停止开合并闭合";
-/// 按出现位置取最靠前的一个；`开口` 排在 `回应` 前面也无妨，取的是位置不是列表顺序。
-const SPEECH_VERBS: &[&str] = &[
-    "下令", "命令", "吩咐", "宣布", "应道", "回应", "回答", "开口", "呐喊", "喊", "喝道", "骂道", "交代", "陈述", "说明",
-    "强调", "询问", "念叨", "嘟囔", "说", "讲", "问",
-];
-
-/// 正文里带「说话」意思的描写换成看得见的嘴部/神情动作，照旧仓库 `visualiseSpeechPerformanceNarration`。
-///
-/// 实测（老仓库 3 镜 v2）：正文里已经没有台词了，模型仍把「高声下令」「语气认真」「没急着开口，只等他把话交代完」
-/// 「说完」所在的整句描写当台词念出来。没有台词的镜头，嘴一律闭着。
-fn visualise_speech(text: &str, has_dialogue: bool) -> String {
-    // 「画外的说话者」是视线方向，不是说话动作
-    const OFFSCREEN: &str = "画外的说话者";
-    const TOKEN: &str = "\u{0}";
-    let mut text = text.replace(OFFSCREEN, TOKEN);
-    for end in ["说完", "讲完", "问完", "回答完", "话音刚落", "话音落下", "对白结束"] {
-        for tail in ["后短暂停顿", "后停顿", "短暂停顿", "停顿", "暂停", "后", ""] {
-            text = text.replace(&format!("{end}{tail}"), &format!("{LIPS_STOP}，"));
-        }
-    }
-
-    let mut out = String::with_capacity(text.len());
-    let mut clause = String::new();
-    for c in text.chars() {
-        if "，。；！？\n".contains(c) {
-            out.push_str(&visualise_clause(&clause));
-            out.push(c);
-            clause.clear();
-        } else {
-            clause.push(c);
-        }
-    }
-    out.push_str(&visualise_clause(&clause));
-
-    if !has_dialogue {
-        out = out.replace(LIPS_MOVING, LIPS_CLOSED);
-    }
-    let collapse = [
-        (format!("{LIPS_MOVING}，{LIPS_MOVING}"), LIPS_MOVING.to_string()),
-        (format!("{LIPS_CLOSED}，{LIPS_CLOSED}"), LIPS_CLOSED.to_string()),
-        (format!("{LIPS_STOP}，{LIPS_MOVING}"), LIPS_STOP.to_string()),
-        (format!("{LIPS_STOP}，{LIPS_CLOSED}"), LIPS_STOP.to_string()),
-        ("，，".into(), "，".into()),
-        ("，。".into(), "。".into()),
-        ("。。".into(), "。".into()),
-        ("\n，".into(), "\n".into()),
-    ];
-    for (from, to) in &collapse {
-        while out.contains(from.as_str()) {
-            out = out.replace(from.as_str(), to);
-        }
-    }
-    out.replace(TOKEN, OFFSCREEN).trim().trim_start_matches('，').trim_end_matches('，').to_string()
-}
-
-/// 一个分句：`语气…` 换成神情；含说话动词的从动词起换成嘴部动作，前面的主语/神情保留；带否定（没开口、只等他说完）的嘴闭着。
-fn visualise_clause(clause: &str) -> String {
-    if let Some(i) = clause.find("语气").or_else(|| clause.find("语速")) {
-        let mood = &clause[i..];
-        let face = if ["轻松", "温和", "平静", "笑", "柔"].iter().any(|w| mood.contains(w)) {
-            "神情放松"
-        } else {
-            "眉心与目光的紧张感增强"
-        };
-        return join_prefix(&clause[..i], face);
-    }
-    let Some(i) = SPEECH_VERBS.iter().filter_map(|v| speech_verb_at(clause, v)).min() else {
-        return clause.to_string();
-    };
-    let prefix = &clause[..i];
-    if ["没", "不", "未", "只等", "等着"].iter().any(|n| prefix.contains(n)) {
-        return LIPS_CLOSED.to_string();
-    }
-    join_prefix(prefix, LIPS_MOVING)
-}
-
-/// 动词在分句里的字节位置；`问题`、`小说`、`回应声`（是声音不是说话）这类跳过。
-fn speech_verb_at(clause: &str, verb: &str) -> Option<usize> {
-    clause.match_indices(verb).map(|(i, _)| i).find(|&i| {
-        let after = &clause[i..];
-        let upto = &clause[..i + verb.len()];
-        !after[verb.len()..].starts_with('声')
-            && !["问题", "讲台", "讲究", "说明书", "说话声"].iter().any(|w| after.starts_with(w))
-            && !["小说", "传说", "听说", "据说", "疑问", "访问", "学问"].iter().any(|w| upto.ends_with(w))
-    })
-}
-
-/// 去掉动词前的「高声」「地」这类修饰，短主语直接接上（众人唇部自然开合），长的用逗号隔开。
-fn join_prefix(prefix: &str, visual: &str) -> String {
-    let mut p = prefix.trim();
-    while let Some(rest) = ["地", "高声", "低声", "轻声", "大声", "厉声", "齐声", "沉声", "冷声", "柔声", "随即", "然后", "并"]
-        .iter()
-        .find_map(|s| p.strip_suffix(s))
-    {
-        p = rest.trim();
-    }
-    match p.chars().count() {
-        0 => visual.to_string(),
-        1..=4 => format!("{p}{visual}"),
-        _ => format!("{p}，{visual}"),
-    }
-}
-
-/// 删掉台词后剩下的空壳：`【对白｜王总】`、`王总：` 这类。
-fn is_dialogue_residue(line: &str, spoken: &[(&Dialogue, String)]) -> bool {
-    let line = line.trim_end_matches(['。', '，']);
-    if line.is_empty() || spoken.iter().any(|(d, _)| d.character.trim() == line) {
-        return true;
-    }
-    if line.starts_with('【') && line.ends_with('】') {
-        return true;
-    }
-    (line.ends_with('：') || line.ends_with(':')) && line.chars().count() <= 12
-}
-
 // ---------------- 标准像提示词 ----------------
 
 /// 性别归一：只认「男 / 女」，认不出返回 None（不猜）。
@@ -798,6 +581,76 @@ pub fn reference_prompt(
             .into(),
     );
     Ok(parts.join("，"))
+}
+
+// ---------------- 群体角色 ----------------
+//
+// 我们自己的规则（旧仓库没有）：实测「三马路群众」只挂一张单人四视图时，视频把那一个人复制了一百多份，
+// 没挂图的镜头则凭空编了一群光头皮衣打手。群体角色改出多人群像，并自动挂到正文泛指人群的镜。
+
+/// 名字里带这些词的角色是一群人（群众、路人……），不是一个人。
+const GROUP_WORDS: [&str; 9] = ["群众", "路人", "人群", "众人", "群演", "村民", "百姓", "围观", "观众"];
+/// 正文泛指人群的词：项目里只有一个群体角色时，出现这些词就算它出镜。
+const CROWD_WORDS: [&str; 8] = ["队伍", "人群", "群众", "众人", "围观", "人潮", "百姓", "村民"];
+/// 群像尺寸：一排 8–10 人全身，横版。
+pub const GROUP_SIZE: &str = "1344x768";
+
+pub fn is_group_name(name: &str) -> bool {
+    GROUP_WORDS.iter().any(|w| name.contains(w))
+}
+
+/// 出镜名单里没有、但正文写到的群体角色：正文写了它的名字，或项目只有它一个群体角色且正文泛指人群。
+pub fn implied_groups(content: &str, cast: &[String], groups: &[String]) -> Vec<String> {
+    let crowd = groups.len() == 1 && CROWD_WORDS.iter().any(|w| content.contains(w));
+    groups
+        .iter()
+        .filter(|g| !cast.contains(g) && (content.contains(g.as_str()) || crowd))
+        .cloned()
+        .collect()
+}
+
+/// 群体角色的群像提示词：8–10 名长相、年龄、体型、衣着各不相同的成员。不要求性别（一群人男女都可能有）。
+pub fn group_reference_prompt(name: &str, appearance: &str, wardrobe_detail: &str, visual_style: &str) -> String {
+    let mut parts = vec![format!("群像参考图，画面中是「{}」里的8到10名普通成员", name.trim())];
+    let style = visual_style.trim();
+    if !style.is_empty() {
+        parts.push(format!("画风：{}", first_chars(style, 120)));
+    }
+    if !appearance.trim().is_empty() {
+        parts.push(format!("群体设定：{}", appearance.trim()));
+    }
+    if !wardrobe_detail.trim().is_empty() {
+        parts.push(format!("整体衣着基调：{}", wardrobe_detail.trim()));
+    }
+    // 实测：只说「各不相同」时 4 张候选全是同龄、同发型、同款灰衬衫的人；逐项列出差异才拉得开。
+    // 颜色也要点名：画风里的「低饱和暖灰」会把只写「深浅冷暖各不相同」的衣服全压成灰绿卡其（6/6 张）
+    parts.push(
+        "成员并排站成一排，全身入镜，正面平视，姿态各自自然；成员之间逐项区分：\
+         年龄从二十出头到五十多岁都有，体型有瘦高、矮壮、发福、精瘦，\
+         发型有平头、光头、偏分、长发、卷发、谢顶，脸型有圆脸、方脸、长脸、尖下巴，\
+         上衣分别是背心、花衬衫、圆领T恤、夹克、工装外套、毛衣、短袖衬衫等不同款式，\
+         上衣颜色逐人不同：白色、藏青、酒红、土黄、浅蓝、黑色、墨绿、米色、棕色、红白格子，\
+         灰色、卡其色、橄榄绿上衣合计最多两人；\
+         任意两人不得穿同款同色的衣服、不得长得相像，不穿统一服装，手里不拿东西；\
+         纯白背景，柔和均匀光线，禁止文字和水印"
+            .into(),
+    );
+    parts.join("，")
+}
+
+/// 角色参考图提示词：群体角色出群像，其余出标准像。
+pub fn character_prompt(
+    name: &str,
+    gender: &str,
+    appearance: &str,
+    wardrobe_detail: &str,
+    visual_style: &str,
+) -> Result<String, ScriptError> {
+    if is_group_name(name) {
+        Ok(group_reference_prompt(name, appearance, wardrobe_detail, visual_style))
+    } else {
+        reference_prompt(gender, appearance, wardrobe_detail, visual_style)
+    }
 }
 
 /// 外貌开头如果单独写了和 `gender` 相同的性别（「女性，…」「女，…」），去掉它，
@@ -899,91 +752,6 @@ mod tests {
     }
 
     #[test]
-    fn video_prompt_renders_dialogues_in_h3_grammar_once() {
-        let d = |c: &str, t: &str, x: &str| Dialogue { character: c.into(), speech_type: t.into(), text: x.into() };
-        let p = video_prompt(
-            "王总拍桌",
-            &[
-                d("王总", "dialogue", "迟到了！"),
-                d("林小满", "offscreen_dialogue", "“对不起”"),
-                d("林小满", "monologue", "完了"),
-                d("旁白", "narration", "这是她入职第一天"),
-                d("王总", "dialogue", "  "),
-                d("王总", "dialogue", "滚出去"),
-            ],
-        );
-        let lines: Vec<&str> = p.lines().collect();
-        assert_eq!(lines[0], "王总拍桌");
-        assert_eq!(lines[1], "王总 (S1) says: <d>[Chinese] 迟到了！</d>.");
-        assert_eq!(lines[2], "林小满 (S2) says in a clearly identified off-screen voice: <d>[Chinese] 对不起</d>.");
-        assert_eq!(
-            lines[3],
-            "林小满 (S2) delivers an internal monologue: <d>[Chinese] 完了</d> while their lips remain completely closed."
-        );
-        assert!(lines[4].starts_with("Audio-only narration track (S3) says: <d>[Chinese] 这是她入职第一天</d>."));
-        assert_eq!(lines[5], "王总 (S1) says: <d>[Chinese] 滚出去</d>.");
-        assert!(lines[6].contains("no additional speech") && lines[6].ends_with(NO_ON_SCREEN_TEXT), "{}", lines[6]);
-        assert_eq!(lines.len(), 7);
-        // 不能出现会被念出来的中文说明
-        assert!(!p.contains("开口说") && !p.contains("台词按顺序"));
-    }
-
-    #[test]
-    fn video_prompt_moves_inline_quotes_out_of_the_action() {
-        let d = |c: &str, x: &str| Dialogue { character: c.into(), speech_type: "dialogue".into(), text: x.into() };
-        // 正文里原样写着的台词删掉，只在 <d> 里出现一次；删剩的「【对白｜X】」「X：」空壳一起去掉
-        let p = video_prompt(
-            "李小虎抬手，高声下令：“出发！”话音刚落众人呐喊。\n【对白｜魏景龙】虎子，兑现了。\n刘大龙：“明白！”",
-            &[d("李小虎", "出发！"), d("魏景龙", "虎子，兑现了。"), d("刘大龙", "明白！")],
-        );
-        let lines: Vec<&str> = p.lines().collect();
-        // 冒号跟着台词一起删，不留「高声下令：」这种会把后文变成台词的壳；「下令」「话音刚落」「呐喊」换成嘴部动作
-        assert_eq!(lines[0], "李小虎抬手，唇部自然开合。唇部停止开合并闭合，众人唇部自然开合。");
-        assert!(!lines[0].contains('：'));
-        assert_eq!(lines[1], "李小虎 (S1) says: <d>[Chinese] 出发！</d>.");
-        assert_eq!(lines[2], "魏景龙 (S2) says: <d>[Chinese] 虎子，兑现了。</d>.");
-        assert_eq!(lines[3], "刘大龙 (S3) says: <d>[Chinese] 明白！</d>.");
-        assert_eq!(p.matches("出发！").count(), 1);
-        assert_eq!(lines.len(), 5);
-
-        // 一对引号里装了两句台词（老仓库「大憨劝阵」原文）：逐句删完不能剩「：“。”」
-        let p = video_prompt(
-            "随后他侧身靠近，语气认真：“虎哥，前面交给我们就行。你在后面压阵。”\n\
-             李小虎应道：“等你们有兄弟的时候，我就退到后头。”说完，他仍留在原处。",
-            &[d("大憨", "虎哥，前面交给我们就行。"), d("大憨", "你在后面压阵。"), d("李小虎", "等你们有兄弟的时候，"), d("李小虎", "我就退到后头。")],
-        );
-        let lines: Vec<&str> = p.lines().collect();
-        assert_eq!(lines[0], "随后他侧身靠近，眉心与目光的紧张感增强。");
-        assert_eq!(lines[1], "李小虎唇部自然开合。唇部停止开合并闭合，他仍留在原处。");
-        assert!(!lines[0].contains('“') && !lines[1].contains('“'), "{p}");
-        assert_eq!(lines[2], "大憨 (S1) says: <d>[Chinese] 虎哥，前面交给我们就行。</d>.");
-        assert_eq!(lines.len(), 7);
-
-        // 老仓库 3 镜 v2 里被念出来的原文（台词已删）：说话描写全换成看得见的动作，声音描写和视线方向不动
-        let p = video_prompt(
-            "大憨走到李小虎身侧，没急着开口，只等他把话交代完。随后他侧身靠近，语气认真：“虎哥。”\n\
-             李小虎嘴角带着笑意，语气轻松地应道：“好。”说完，他仍留在原处。\n\
-             魏景龙眼眶发红地开口回应。回应声压过街面，他望向画外的说话者，没有问题。",
-            &[d("大憨", "虎哥。"), d("李小虎", "好。")],
-        );
-        let lines: Vec<&str> = p.lines().collect();
-        assert_eq!(lines[0], "大憨走到李小虎身侧，唇部保持闭合。随后他侧身靠近，眉心与目光的紧张感增强。");
-        assert_eq!(lines[1], "李小虎嘴角带着笑意，神情放松。唇部停止开合并闭合，他仍留在原处。");
-        assert_eq!(lines[2], "魏景龙眼眶发红，唇部自然开合。回应声压过街面，他望向画外的说话者，没有问题。");
-        for bad in ["开口", "交代", "语气", "应道", "说完"] {
-            assert!(!lines[..3].concat().contains(bad), "{bad}: {p}");
-        }
-
-        // 没台词的镜头嘴闭着
-        let silent = video_prompt("她低声说了句什么，转身离开。", &[]);
-        assert!(silent.starts_with("她唇部保持闭合，转身离开。\n"), "{silent}");
-
-        // 没台词：正文 + 「不要人声」约束 + 不要字幕
-        let silent = video_prompt(" 推门 ", &[]);
-        assert_eq!(silent, format!("推门\n{SOUNDSCAPE_SILENT} {NO_ON_SCREEN_TEXT}"));
-    }
-
-    #[test]
     fn reference_prompt_is_deterministic_and_refuses_to_guess() {
         let p = reference_prompt("女", "22岁青年女性，黑色齐肩短发", "白衬衫", "日系赛璐璐").unwrap();
         assert!(p.starts_with("单人正面大头贴，性别：女性，画风：日系赛璐璐，22岁青年女性"));
@@ -1003,6 +771,27 @@ mod tests {
         // 都没写：不猜
         assert!(reference_prompt("原文未明确", "黑色长发", "", "").is_err());
         assert!(reference_prompt("女", "  ", "", "").is_err());
+    }
+
+    #[test]
+    fn 群体角色出群像并挂到泛指人群的镜() {
+        assert!(is_group_name("三马路群众") && !is_group_name("李小虎"));
+        let p = character_prompt("三马路群众", "", "", "", "真人写实").unwrap();
+        assert!(p.starts_with("群像参考图，画面中是「三马路群众」里的8到10名普通成员，画风：真人写实，成员并排"), "{p}");
+        assert!(p.contains("年龄从二十出头到五十多岁都有") && p.contains("任意两人不得穿同款同色的衣服") && p.contains("不穿统一服装"));
+        assert!(p.contains("上衣颜色逐人不同：白色、藏青、酒红") && p.contains("灰色、卡其色、橄榄绿上衣合计最多两人"));
+        // 个人仍走标准像，缺性别照样报错
+        assert!(character_prompt("李小虎", "", "黑色长发", "", "").is_err());
+
+        let groups = vec!["三马路群众".to_string()];
+        let cast = vec!["李小虎".to_string()];
+        assert_eq!(implied_groups("保留周围队伍蓄势待发的背景。", &cast, &groups), groups);
+        assert!(implied_groups("两人对视。", &cast, &groups).is_empty());
+        let both = vec!["李小虎".to_string(), "三马路群众".to_string()];
+        assert!(implied_groups("一百多名三马路群众挥臂。", &both, &groups).is_empty(), "已在名单里不重复加");
+        // 两个群体角色时泛指词分不清是谁：只认写了名字的
+        let two = vec!["三马路群众".to_string(), "金虎手下路人".to_string()];
+        assert_eq!(implied_groups("队伍出发，三马路群众呐喊。", &cast, &two), vec!["三马路群众".to_string()]);
     }
 
     #[test]

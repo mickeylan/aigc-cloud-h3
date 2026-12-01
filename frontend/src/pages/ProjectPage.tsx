@@ -457,6 +457,21 @@ ${r.prompt_sent}`,
     }
   };
 
+  // 旧仓库「AI 重新设计」：按静止首帧规则重写画面提示词，写回分镜
+  const redesignImagePrompt = async () => {
+    setBusy(true);
+    onNotice("");
+    try {
+      const p = await api.redesignSceneImagePrompt(scene.id);
+      await onChanged();
+      onNotice(`画面提示词已重新设计，点「生成画面」用它出图：\n${p}`);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const selectImage = async (id: string) => {
     try {
       await api.selectSceneImage(id);
@@ -470,7 +485,7 @@ ${r.prompt_sent}`,
     try {
       await api.useSceneImageAsReference(id);
       await loadRefs();
-      onNotice("已把这张画面加成参考图（场景参考）。");
+      onNotice("已把这张画面加成分镜图关键帧参考（视频里编号排最后）。");
     } catch (e) {
       onError(String(e));
     }
@@ -551,8 +566,11 @@ ${r.prompt_sent}`,
           <button className="btn" disabled={busy} onClick={() => void save()}>
             保存
           </button>
+          <button className="btn" disabled={busy} onClick={() => void redesignImagePrompt()}>
+            AI 重新设计画面
+          </button>
           <button className="btn" disabled={busy} onClick={() => void generateImage()}>
-            生成分镜画面
+            {images.length > 0 ? "重新生成画面" : "生成画面"}
           </button>
           <button className="btn btn-primary" disabled={busy} onClick={() => void generate()}>
             生成视频
@@ -560,7 +578,7 @@ ${r.prompt_sent}`,
         </div>
         <p className="text-xs text-slate-500">
           栖枢时长只收 4–15 的整数（2K 只收 5/10/15）；提示词优化器已关掉，英文执行稿会一字不差送上去。
-          生图用中文提示词，模型 rsclaw-image-v3。
+          生图优先用画面提示词（「AI 重新设计画面」按旧仓库静止首帧规则写），模型 rsclaw-image-v3 纯文生图，全高清尺寸。
         </p>
       </div>
 
@@ -578,7 +596,7 @@ ${r.prompt_sent}`,
           <ul className="mb-3 space-y-1">
             {refs.map((r, i) => (
               <li key={r.id} className="flex items-center gap-2 text-sm">
-                <span className="w-8 shrink-0 font-mono text-xs text-accent">
+                <span className="w-20 shrink-0 whitespace-nowrap font-mono text-xs text-accent">
                   &lt;Picture {i + 1}&gt;
                 </span>
                 <span className="w-16 shrink-0 text-xs text-slate-400">
@@ -622,12 +640,12 @@ ${r.prompt_sent}`,
         <div className="mb-2 flex items-center">
           <span className="text-sm font-medium text-slate-200">分镜画面</span>
           <span className="ml-2 text-xs text-slate-500">
-            栖枢文生图出的分镜草图，可以加成参考图喂给视频
+            栖枢文生图出的静止首帧；「分镜图用于视频」后作为关键帧参考喂给视频
           </span>
         </div>
         {images.length === 0 ? (
           <div className="text-xs text-slate-500">
-            还没有画面。填好中文提示词后点「生成分镜画面」。
+            等待生成画面。可先点「AI 重新设计画面」，再点「生成画面」。
           </div>
         ) : (
           <ul className="space-y-2">
@@ -696,7 +714,7 @@ ${r.prompt_sent}`,
                       className="btn px-2 py-0.5 text-xs"
                       onClick={() => void useImageAsRef(im.id)}
                     >
-                      作参考图
+                      分镜图用于视频
                     </button>
                   )}
                   {(im.status === "pending" || im.status === "running") && (

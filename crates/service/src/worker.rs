@@ -45,7 +45,9 @@ pub async fn tick(state: &AppState, sink: Option<&dyn EventSink>) -> Vec<String>
     for candidate in candidates {
         let Some(job_id) = candidate.provider_job_id.clone() else {
             // 还没提交成功：重试提交（幂等键用候选 id，不会重复建任务）
-            match submit_candidate(state, &client, &candidate.id, &candidate.scene_id).await {
+            match submit_candidate(state, &client, &candidate.id, &candidate.scene_id, candidate.prompt_sent.as_deref())
+                .await
+            {
                 Ok(msg) => actions.push(msg),
                 Err(e) => {
                     actions.push(format!("提交失败：{e}"));
@@ -155,7 +157,106 @@ pub async fn tick(state: &AppState, sink: Option<&dyn EventSink>) -> Vec<String>
         }
     }
 
+    // 场景空镜：同一套流程
+    let locations = match state.db.list_active_location_images().await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("读场景空镜列表失败：{e}");
+            Vec::new()
+        }
+    };
+    for image in locations {
+        match tick_location_image(state, &client, &image).await {
+            Ok(Some(msg)) => actions.push(msg),
+            Ok(None) => {}
+            Err(e) => {
+                actions.push(format!("场景空镜处理失败：{e}"));
+                let _ = state.db.fail_location_image(&image.id, &e, &now_iso()).await;
+            }
+        }
+        if let Some(sink) = sink {
+            sink.emit(EVENT_TASK_UPDATE, serde_json::json!({ "location_id": image.location_id }));
+        }
+    }
+
     actions
+}
+
+/// 推进一张场景空镜。返回 `Ok(None)` 表示还在跑。
+async fn tick_location_image(
+    state: &AppState,
+    client: &QishuClient,
+    image: &schema::models::LocationImage,
+) -> Result<Option<String>, String> {
+    let Some(job_id) = image.provider_job_id.clone() else {
+        let request = qishu_client::ImageRequest {
+            model: qishu_client::IMAGE_MODEL.to_string(),
+            prompt: image.prompt_sent.clone().unwrap_or_default(),
+            size: image.size.clone().unwrap_or_else(|| "1344x768".to_string()),
+            quality: image.quality.clone().unwrap_or_else(|| "medium".to_string()),
+            seed: None,
+        };
+        if request.prompt.trim().is_empty() {
+            return Err("场景空镜提示词为空".into());
+        }
+        let submission = client.submit_image(&request, Some(&image.id)).await.map_err(|e| e.to_string())?;
+        let job_id = submission.job_id().ok_or_else(|| "栖枢没有返回任务 id".to_string())?.to_string();
+        state
+            .db
+            .update_location_image_job(&image.id, &job_id, submission.image_url(), &now_iso())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(format!("场景空镜已提交 {job_id}")));
+    };
+
+    let job = client.poll(&job_id).await.map_err(|e| e.to_string())?;
+    match job.state() {
+        JobState::Completed => {
+            let url = image
+                .image_url
+                .clone()
+                .or_else(|| job.output_url().map(|s| s.to_string()))
+                .ok_or_else(|| format!("任务 {job_id} 完成但没有图片地址"))?;
+            let l = state.db.get_location(&image.location_id).await.map_err(|e| e.to_string())?;
+            let path: PathBuf = state
+                .data_dir
+                .join("projects")
+                .join(&l.project_id)
+                .join("locations")
+                .join(format!("{}.png", image.id));
+            if let Err(e) = client.download_image(&url, &path).await {
+                if matches!(e, qishu_client::QishuError::ImageNotReady) {
+                    return Ok(None);
+                }
+                return Err(e.to_string());
+            }
+            let (w, h) = image_size(&path);
+            state
+                .db
+                .complete_location_image(&image.id, &path.to_string_lossy(), w, h, &now_iso())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Some(format!("场景空镜已落盘 {}", path.display())))
+        }
+        JobState::Failed => Err("云端生成失败".into()),
+        JobState::Cancelled => {
+            let _ = state.db.cancel_location_image(&image.id, &now_iso()).await;
+            Ok(Some(format!("场景空镜任务 {job_id} 已取消")))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 取消一张场景空镜对应的云端任务。
+pub async fn cancel_location_image(state: &AppState, image_id: &str) -> Result<(), String> {
+    let image = state.db.get_location_image(image_id).await.map_err(|e| e.to_string())?;
+    if let Some(job_id) = image.provider_job_id {
+        let settings = state.settings_snapshot().await;
+        if let Ok(client) = QishuClient::new(&settings.qishu_base_url, &settings.qishu_api_key) {
+            let _ = client.cancel(&job_id).await;
+        }
+    }
+    state.db.cancel_location_image(image_id, &now_iso()).await.map_err(|e| e.to_string())
 }
 
 /// 推进一张画面：没提交就提交，提交了就轮询，完成了就下载落盘。
@@ -293,10 +394,11 @@ pub async fn cancel_portrait(state: &AppState, image_id: &str) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
-/// 组装一个分镜的栖枢请求（不提交）。
-pub async fn build_request(
+/// 组装栖枢请求；`prompt` 给了就原样用（候选里存的那份），不给就现写。
+async fn request_with_prompt(
     state: &AppState,
     scene_id: &str,
+    prompt: Option<&str>,
 ) -> Result<(qishu_client::VideoRequest, String), String> {
     let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
     let refs = state.db.list_references(scene_id).await.map_err(|e| e.to_string())?;
@@ -315,7 +417,14 @@ pub async fn build_request(
             continue; // 首帧走 frames.start
         }
         let data_uri = file_to_data_uri(std::path::Path::new(&r.file_path))?;
-        inputs.push(manju_core::RefInput::new(role, r.label.clone(), data_uri));
+        let mut input = manju_core::RefInput::new(role, r.label.clone(), data_uri);
+        // 自动挂的标准像带角色名：正文里的名字会换成 <Subject N>
+        if let Some(cid) = &r.character_id {
+            if let Ok(c) = state.db.get_character(cid).await {
+                input = input.with_name(c.name);
+            }
+        }
+        inputs.push(input);
     }
     // 首帧单独处理（栖枢会把它收成 role: start_frame）
     for r in &refs {
@@ -329,12 +438,25 @@ pub async fn build_request(
         }
     }
 
-    let draft = if scene.prompt_en.trim().is_empty() {
-        scene.prompt_zh.clone()
-    } else {
-        scene.prompt_en.clone()
+    let mut prepared = match prompt {
+        Some(p) => {
+            let (references, _) = manju_core::number_references(&inputs).map_err(|e| e.to_string())?;
+            manju_core::PreparedVideo { prompt: p.to_string(), references, start_frame: None }
+        }
+        // 手写了英文执行稿：逐字提交（只补参考图引用块），不再过 H3 编写器
+        None if !scene.prompt_en.trim().is_empty() => {
+            manju_core::prepare_video(&scene.prompt_en, &inputs).map_err(|e| e.to_string())?
+        }
+        None => {
+            let (references, _) = manju_core::number_references(&inputs).map_err(|e| e.to_string())?;
+            let prompt = write_h3_prompt(state, &scene, &references).await?;
+            manju_core::PreparedVideo { prompt, references, start_frame: None }
+        }
     };
-    let prepared = manju_core::prepare_video(&draft, &inputs).map_err(|e| e.to_string())?;
+    prepared.start_frame = inputs
+        .iter()
+        .find(|r| r.role == schema::models::ReferenceRole::StartFrame)
+        .map(|r| r.data_uri.clone());
     let request = manju_core::to_qishu_request(
         &prepared,
         &settings.video_resolution,
@@ -345,16 +467,72 @@ pub async fn build_request(
     Ok((request, prepared.prompt))
 }
 
+/// 组装一个分镜的栖枢请求（不提交）。没有手写英文稿时调文本模型写 H3 提示词，返回的第二项就是它。
+pub async fn build_request(
+    state: &AppState,
+    scene_id: &str,
+) -> Result<(qishu_client::VideoRequest, String), String> {
+    request_with_prompt(state, scene_id, None).await
+}
+
+/// 中文分镜 → H3 英文提示词。出镜、发声却没挂标准像的角色（比如群众）交代给编写器别写中文名。
+async fn write_h3_prompt(
+    state: &AppState,
+    scene: &schema::models::Scene,
+    references: &[manju_core::PreparedReference],
+) -> Result<String, String> {
+    let dialogues: Vec<manju_core::script::Dialogue> =
+        serde_json::from_str(&scene.dialogues_json).unwrap_or_default();
+    let has_ref = |n: &str| references.iter().any(|r| r.name.as_deref() == Some(n));
+    let mut unreferenced: Vec<String> = Vec::new();
+    let mut visible: Vec<String> = Vec::new();
+    for sc in state.db.list_scene_characters(&scene.id).await.map_err(|e| e.to_string())? {
+        if sc.kind == "mentioned" {
+            continue;
+        }
+        if let Ok(c) = state.db.get_character(&sc.character_id).await {
+            if sc.kind == "visible" {
+                visible.push(c.name.clone());
+            }
+            unreferenced.push(c.name);
+        }
+    }
+    unreferenced.extend(dialogues.iter().map(|d| d.character.trim().to_string()));
+    let mut names: Vec<String> = Vec::new();
+    for n in unreferenced {
+        if !n.is_empty() && !has_ref(&n) && !manju_core::h3::is_narrator(&n) && !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let style = crate::drama::visual_style(state, &scene.project_id).await;
+    let h3 = manju_core::h3::H3Scene {
+        title: &scene.title,
+        content: &scene.prompt_zh,
+        location: &scene.location,
+        duration_secs: scene.duration_secs,
+        style: &style,
+        dialogues: &dialogues,
+        references,
+        unreferenced: &names,
+        visible: &visible,
+        blocking: "",
+    };
+    crate::drama::write_video_prompt(state, &h3).await
+}
+
 /// 提交一个分镜的视频生成。
 ///
 /// 幂等键用候选 id，所以「提交时网络断了，重试」不会重复建任务、不会重复扣费。
+/// 提示词用候选落库时那份（`prompt_sent`），不重新调文本模型：重写一次结果会变，也多花一次钱。
 pub async fn submit_candidate(
     state: &AppState,
     client: &QishuClient,
     candidate_id: &str,
     scene_id: &str,
+    prompt_sent: Option<&str>,
 ) -> Result<String, String> {
-    let (request, _) = build_request(state, scene_id).await?;
+    let prompt = prompt_sent.filter(|p| !p.trim().is_empty());
+    let (request, _) = request_with_prompt(state, scene_id, prompt).await?;
     let job_id = client
         .submit(&request, Some(candidate_id))
         .await
@@ -451,11 +629,29 @@ pub async fn build_image_request(
         return Err("分镜还没有提示词，先填中文提示词".into());
     }
 
-    let request = manju_core::to_qishu_image_request(
+    // 旧仓库 `buildQwenSceneExecutionPrompt`：压缩到 1400 字；画面里没人时加零人物约束
+    let names: Vec<String> = state
+        .db
+        .list_characters(&scene.project_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    let has_visible = state
+        .db
+        .list_scene_characters(scene_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|c| c.kind == "visible");
+    let prompt = manju_core::keyframe::execution_prompt(&prompt, &names, has_visible);
+    let mut request = manju_core::to_qishu_image_request(
         &prompt,
         &project.aspect_ratio,
         &settings.image_quality,
     );
+    request.size = manju_core::keyframe::keyframe_size(&project.aspect_ratio).to_string();
     let sent = request.prompt.clone();
     Ok((request, sent))
 }
@@ -582,7 +778,7 @@ pub async fn cancel_image(state: &AppState, image_id: &str) -> Result<(), String
 
 /// 把一张已完成的画面加成该分镜的参考图，这样它就能喂给视频生成。
 ///
-/// 角色是 `scene`（场景/环境参考），排在其它参考图后面；
+/// 角色是 `scene`，标签「分镜画面关键帧」，排在其它参考图后面；
 /// 具体编号由 `manju_core::number_references` 在提交前统一排。
 pub async fn use_image_as_reference(
     state: &AppState,
@@ -603,7 +799,8 @@ pub async fn use_image_as_reference(
             &image.scene_id,
             "scene",
             &path,
-            "分镜画面",
+            // 标签带「关键帧」：H3 编号排最后，并按旧仓库关键帧定义绑定
+            "分镜画面关键帧",
             &crate::utils::now_iso(),
         )
         .await

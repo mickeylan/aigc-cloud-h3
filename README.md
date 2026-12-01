@@ -127,6 +127,29 @@ cargo test -p manju_service --test live_drama_e2e -- --ignored --nocapture
 
 # 真实栖枢角色标准像——不调文本模型，约 3 分钟
 cargo test -p manju_service --test live_portrait_e2e -- --ignored --nocapture
+
+# 旧仓库「李小虎」第 1 集前 3 镜整链（场景空镜 + H3 提示词 + 3 条带声视频 + 合成）——约 45 分钟
+# 数据在 .local/oldrepo/demo/；DEMO_KEYFRAME=1 再出纯文生图关键帧挂给视频；DEMO_OLD_IMAGES=1 改为导入旧仓库的场景图和关键帧
+cargo test -p manju_service --test live_oldrepo_demo_e2e -- --ignored --nocapture
+# 在已有运行目录里重做一镜：先出关键帧人工看（DEMO_REDESIGN=1 先重写画面提示词），再换上它重出这镜视频并重新合成
+DEMO_RUN_DIR=.local/demo_run/<时间> DEMO_REDO=s3 DEMO_STEP=keyframe cargo test -p manju_service --test live_oldrepo_demo_e2e live_oldrepo_demo_redo -- --ignored --nocapture
+DEMO_RUN_DIR=.local/demo_run/<时间> DEMO_REDO=s3 DEMO_STEP=video DEMO_IMAGE=<画面 id> cargo test -p manju_service --test live_oldrepo_demo_e2e live_oldrepo_demo_redo -- --ignored --nocapture
+# 去掉关键帧参考重出多镜：DEMO_IMAGE=none DEMO_REDO=s1,s2,s3；文本模型额度用完时加 DEMO_REUSE_PROMPT=1 沿用旧提示词（只删关键帧那行）
+```
+
+旧仓库**真正第一镜 199**（场景1 三马路集结，6 秒，无对白；数据 `.local/oldrepo/demo/demo_199.json`，
+素材 `.local/oldrepo/demo/199/`）：
+
+```bash
+# 不花钱：校验本地数据、8 名出镜角色 + 场景空镜的挂图顺序（即 <Picture N>）
+cargo test -p manju_service --test live_oldrepo_199_e2e oldrepo_199_setup
+
+# 只组装并打印 H3 英文提示词（只花文本模型 token，不提交视频）
+cargo test -p manju_service --test live_oldrepo_199_e2e live_oldrepo_199_prompt -- --ignored --nocapture
+
+# 真出片（约 5–10 分钟），成片存到 .local/live_199.mp4
+cargo test -p manju_service --test live_oldrepo_199_e2e live_oldrepo_199_video -- --ignored --nocapture
+# SHOT199_KEYFRAME=1 再挂旧关键帧 keyframe_199.png（默认不挂，理由同上）
 ```
 
 `live_drama_e2e` 实测 1 集 30 秒：方案约 110 秒、剧本约 130 秒、档案约 90 秒，全程约 5.5 分钟。
@@ -157,9 +180,11 @@ cargo test -p manju_service --test live_portrait_e2e -- --ignored --nocapture
      这类会自动转成 `<Picture 2>`。
    - 时长是 4–15 的整数（**2K 只收 5/10/15**）。
 4. **参考图**：按 `+ 角色 / + 场景 / + 画风 / + 首帧` 加，顺序就是 `<Picture N>` 的编号，角色图排最前。
-5. **分镜画面**（可选）：点「生成分镜画面」，栖枢约 2–3 分钟出图。出图后
+5. **分镜画面**（可选，静止首帧关键帧）：先点「AI 重新设计画面」（需文本模型 Key），按旧仓库无参考图
+   静止首帧链写画面提示词并存回分镜；再点「生成画面」，栖枢纯文生图（16:9 出 1920x1080，9:16 出 1080x1920），约 2–3 分钟。出图后
    - 「选它」＝把这张标为该分镜的选定画面；
-   - 「作参考图」＝把它加成 `scene` 角色的参考图，喂给后面的视频生成。
+   - 「分镜图用于视频」＝加成标签「分镜画面关键帧」的 `scene` 参考图，视频里编号排最后。
+   - **先看一眼再用**：纯文生图偶尔会出无人空街（实测 3 张里 1 张），这种直接「重新生成画面」。
 6. **生成视频**：5–10 分钟。完成后可以「选定」某条候选。
 7. 每镜都选定后，回到项目页「合并成片」。
 
@@ -170,6 +195,8 @@ cargo test -p manju_service --test live_portrait_e2e -- --ignored --nocapture
 2. 每集点「生成本集剧本」：分镜整集写进「分镜」标签。**重新生成会删掉该集旧分镜及其视频/画面/参考图**，会先弹确认。
 3. 角色：「AI 生成档案」→ 人工改 →「保存并审核通过」→「生成标准像」（栖枢，768x1344，计费）→「选定」。
    选定后标准像自动作为「角色」参考图挂到该角色**出镜**的每一镜，排第一位；只发声、被提及的镜不挂。
+4. 场景（🏞 场景面板）：地点来自方案 `locations` 和分镜「地点」。每个地点可「栖枢 生成参考图」多次（旧仓库场景空镜提示词，
+   16:9 出 1344x768），在「参考图版本」里「设为当前」→ 自动挂到**地点名完全相同**的每一镜，排在角色图之后。
 
 ---
 
@@ -185,12 +212,20 @@ cargo test -p manju_service --test live_portrait_e2e -- --ignored --nocapture
 外加**分镜画面（生图）**：中文提示词 → 栖枢文生图 → 缩略图 → 「选它」/「作参考图」喂给视频；
 以及**剧本链路 + 角色标准像**（M8）：创作方案 → 分集剧本 → 分镜，角色档案 → 标准像 → 自动挂参考图。
 真实 MiniMax 与真实栖枢标准像均已端到端跑通。
+**场景空镜 + 关键帧**：地点资产多候选、人工设为当前后按地点名自动挂参考图；分镜关键帧照搬旧仓库无参考图 Qwen 静止首帧链
+（`crates/core/prompts/h3/keyframe-t2i-system.md` 原文，两次尝试，校验指令开头 / 运镜词 / 图标签）。
+栖枢 `rsclaw-image-v3` 不收参考图（实测报错），所以关键帧只能纯文生图，锁不住角色长相，靠视频阶段的角色参考图兜。
 
-**不另做配音**：剧本里的台词按旧仓库 H3 语法逐字拼进视频提示词（`王总 (S1) says: <d>[Chinese] 迟到了！</d>.`，
-旁白和内心独白嘴唇不动），并写死「不要字幕」和声音约束，靠栖枢视频自带音轨说出来，所以设置里「成片自带音轨」默认开。
-实测用中文写法「王总开口说：“…”」时，模型会把「王总开口说」也念出来，所以改了；正文里「高声下令」「语气认真」「说完」
-这类带说话意思的描写也会被念出来，所以照旧仓库换成「唇部自然开合」「眉心与目光的紧张感增强」等看得见的动作。
-**已知问题**：「No subtitles」压不住烧字幕（老仓库 3 镜实测 2 镜仍有中文字幕）；音色无法跨镜固定。
+**不另做配音**：台词靠栖枢视频自带音轨说出来（设置里「成片自带音轨」默认开）。视频提示词在**提交前**生成，
+照搬旧仓库「重新生成视频提示词」这条链（提示词原文在 `crates/core/prompts/h3/`）：
+站位分析（失败不挡）→ 「H3 视觉编写器」把中文分镜编译成英文镜头稿，台词处只写 `[[D1]]` 占位符；
+校验（无中文、Shot 1 不带时间、切点递增且在片长内）不过就让模型改，最多 2 次，还不过就报错不提交 →
+占位符不齐或全挤在镜尾时由台词规划器定位置（2 次不合格报错）→
+代码确定性组装六段式：角色名换 `<Subject N>`，占位符换成 `<Subject 1> (S1) says: <d>[Chinese] …</d>.`（台词只来自结构化对白）→
+导演简报改写 summary、追加站位类约束（失败保持模板）。参考图顺序：角色 → 场景 → 画风 → 标签含「关键帧」的分镜关键帧压尾。
+生成的提示词存在候选的 `prompt_sent`，worker 提交时直接用；手写了英文执行稿的分镜逐字提交，不过编写器。
+起因：直接把中文剧本正文交给视频模型，它会把叙述当台词念出来（老仓库 3 镜实测）。
+**已知问题**：烧字幕尚未解决；音色无法跨镜固定；每镜提交前多 3–6 次文本模型调用。
 
 **不做**（后续阶段）：字幕 / 一键全片。
 

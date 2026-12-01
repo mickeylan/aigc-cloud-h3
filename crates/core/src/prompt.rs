@@ -19,11 +19,19 @@ pub struct RefInput {
     pub label: String,
     /// `data:image/...;base64,...`。
     pub data_uri: String,
+    /// 角色标准像对应的角色名：正文里的这个名字会换成 `<Subject N>`。
+    pub name: Option<String>,
 }
 
 impl RefInput {
     pub fn new(role: ReferenceRole, label: impl Into<String>, data_uri: impl Into<String>) -> Self {
-        Self { role, label: label.into(), data_uri: data_uri.into() }
+        Self { role, label: label.into(), data_uri: data_uri.into(), name: None }
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.name = (!name.trim().is_empty()).then(|| name.trim().to_string());
+        self
     }
 }
 
@@ -46,6 +54,7 @@ pub struct PreparedReference {
     pub role: ReferenceRole,
     pub label: String,
     pub data_uri: String,
+    pub name: Option<String>,
 }
 
 /// 拼装失败。
@@ -57,11 +66,16 @@ pub enum PrepareError {
     BadDataUri { index: usize, reason: String },
 }
 
+/// 分镜画面关键帧：栖枢只认 subject / scene / style，关键帧以 `scene` 角色提交，靠标签里的「关键帧」区分。
+pub fn is_keyframe(label: &str) -> bool {
+    label.contains("关键帧")
+}
+
 /// 把参考图按规则编号并生成引用块。
 ///
 /// 规则：
-/// 1. 角色（subject）排前面，其次场景，再次画风；首帧不参与编号。
-///    —— 旧仓库里身份图优先，同级按用户 ↑↓ 顺序。
+/// 1. 角色（subject）排前面，其次场景，再次画风，分镜关键帧最后；首帧不参与编号。
+///    —— 旧仓库里身份图优先、关键帧压尾（`sceneVideoReferenceFiles`），同级按用户 ↑↓ 顺序。
 /// 2. 编号从 1 开始，顺序即 `<Picture N>`。
 /// 3. 每个角色参考图额外得到一个 `<Subject N>`（角色序号独立连续）。
 pub fn number_references(refs: &[RefInput]) -> Result<(Vec<PreparedReference>, Vec<String>), PrepareError> {
@@ -69,9 +83,10 @@ pub fn number_references(refs: &[RefInput]) -> Result<(Vec<PreparedReference>, V
         .iter()
         .filter(|r| r.role != ReferenceRole::StartFrame)
         .collect();
-    // 稳定排序：subject(0) → scene(1) → style(2)，同级保持原顺序
+    // 稳定排序：subject(0) → scene(1) → style(2) → 关键帧(3)，同级保持原顺序
     ordered.sort_by_key(|r| match r.role {
         ReferenceRole::Subject => 0,
+        ReferenceRole::Scene if is_keyframe(&r.label) => 3,
         ReferenceRole::Scene => 1,
         ReferenceRole::Style => 2,
         ReferenceRole::StartFrame => 3,
@@ -89,8 +104,10 @@ pub fn number_references(refs: &[RefInput]) -> Result<(Vec<PreparedReference>, V
         let picture_index = i + 1;
         if r.role == ReferenceRole::Subject {
             let subject_index = subject_lines.len() + 1;
+            // 实测（老仓库 3 镜 v3）：只挂一张白底标准像的镜头，整段拍成了白底棚拍
             subject_lines.push(format!(
-                "<Subject {subject_index}> is the character shown in <Picture {picture_index}>, described as {label}.",
+                "<Subject {subject_index}> is the character shown in <Picture {picture_index}>, described as {label}. \
+                 <Picture {picture_index}> defines only identity and wardrobe; ignore its plain background and framing.",
                 label = r.label
             ));
         }
@@ -99,6 +116,7 @@ pub fn number_references(refs: &[RefInput]) -> Result<(Vec<PreparedReference>, V
             role: r.role,
             label: r.label.clone(),
             data_uri: r.data_uri.clone(),
+            name: r.name.clone(),
         });
     }
     Ok((prepared, subject_lines))
@@ -184,7 +202,7 @@ pub fn normalize_picture_markers(text: &str) -> String {
 /// 2. 英文执行稿正文（标记已归一化）
 pub fn compose_prompt(draft: &str, prepared: &[PreparedReference], subject_lines: &[String]) -> String {
     let block = build_reference_block(prepared, subject_lines);
-    let body = normalize_picture_markers(draft.trim());
+    let body = name_subjects(&normalize_picture_markers(draft.trim()), prepared);
     if block.is_empty() {
         return body;
     }
@@ -192,6 +210,49 @@ pub fn compose_prompt(draft: &str, prepared: &[PreparedReference], subject_lines
         return block;
     }
     format!("{block}\n\n{body}")
+}
+
+/// 正文里的角色名换成 `<Subject N>`（照旧仓库：除台词外正文不出现角色名）；`<d>…</d>` 里的台词不动。
+/// 长名字先换，免得「李小虎」被「小虎」截断。
+fn name_subjects(body: &str, prepared: &[PreparedReference]) -> String {
+    let mut names: Vec<(&str, usize)> = prepared
+        .iter()
+        .filter(|r| r.role == ReferenceRole::Subject)
+        .enumerate()
+        .filter_map(|(i, r)| r.name.as_deref().map(|n| (n, i + 1)))
+        .collect();
+    if names.is_empty() {
+        return body.to_string();
+    }
+    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.chars().count()));
+
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        let (plain, spoken) = match rest.find("<d>") {
+            Some(i) => match rest[i..].find("</d>") {
+                Some(j) => (&rest[..i], Some(&rest[i..i + j + 4])),
+                None => (rest, None),
+            },
+            None => (rest, None),
+        };
+        // 先换成占位符，避免已换好的 `<Subject 1>` 再被别的名字命中
+        let mut text = plain.to_string();
+        for (k, (name, _)) in names.iter().enumerate() {
+            text = text.replace(name, &format!("\u{0}{k}\u{0}"));
+        }
+        for (k, (_, n)) in names.iter().enumerate() {
+            text = text.replace(&format!("\u{0}{k}\u{0}"), &format!("<Subject {n}>"));
+        }
+        out.push_str(&text);
+        match spoken {
+            Some(s) => {
+                out.push_str(s);
+                rest = &rest[plain.len() + s.len()..];
+            }
+            None => return out,
+        }
+    }
 }
 
 /// 一次性把分镜素材拼成可提交的请求。
@@ -236,6 +297,18 @@ mod tests {
         assert_eq!(subject_lines.len(), 1);
         assert!(subject_lines[0].contains("<Subject 1>"));
         assert!(subject_lines[0].contains("<Picture 1>"));
+    }
+
+    #[test]
+    fn 分镜关键帧排在最后() {
+        let refs = vec![
+            RefInput::new(ReferenceRole::Scene, "分镜关键帧", d("K")),
+            RefInput::new(ReferenceRole::Scene, "三马路街面", d("L")),
+            RefInput::new(ReferenceRole::Subject, "甲", d("A")),
+        ];
+        let (prepared, _) = number_references(&refs).unwrap();
+        let labels: Vec<&str> = prepared.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["甲", "三马路街面", "分镜关键帧"]);
     }
 
     #[test]
@@ -284,6 +357,27 @@ mod tests {
         assert!(out.prompt.contains("reference_images:"));
         assert!(out.prompt.contains("- <Picture 1>: 林小满"));
         assert!(out.prompt.contains("[Shot 1] 林小满推开门"));
+    }
+
+    #[test]
+    fn 正文角色名换成subject_台词不动() {
+        let refs = vec![
+            RefInput::new(ReferenceRole::Subject, "李小虎 标准像", d("A")).with_name("李小虎"),
+            RefInput::new(ReferenceRole::Subject, "大憨 标准像", d("B")).with_name("大憨"),
+            RefInput::new(ReferenceRole::Subject, "手动图", d("C")),
+        ];
+        let out = prepare_video(
+            "大憨走到李小虎身侧。\n大憨 (S1) says: <d>[Chinese] 李小虎，交给大憨。</d>.\n李小虎 (S2) says: <d>[Chinese] 好。</d>.",
+            &refs,
+        )
+        .unwrap();
+        let body = out.prompt.split("\n\n").last().unwrap();
+        assert_eq!(
+            body,
+            "<Subject 2>走到<Subject 1>身侧。\n<Subject 2> (S1) says: <d>[Chinese] 李小虎，交给大憨。</d>.\n<Subject 1> (S2) says: <d>[Chinese] 好。</d>."
+        );
+        // 引用块里的 label 照旧带名字；标准像只管长相，不管背景
+        assert!(out.prompt.contains("described as 李小虎 标准像. <Picture 1> defines only identity and wardrobe"));
     }
 
     #[test]

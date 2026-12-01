@@ -414,9 +414,11 @@ fn end_to_end_scene_image() {
     let (request, prompt) = rt
         .block_on(worker::build_image_request(&state, "s1"))
         .unwrap();
-    assert_eq!(request.size, "720x1280", "9:16 应该换算成 720x1280");
+    assert_eq!(request.size, "1080x1920", "分镜关键帧按旧仓库至少全高清：9:16 → 1080x1920");
     assert_eq!(request.quality, "medium");
-    assert_eq!(prompt, "一个红卡");
+    // 本镜没有可见角色、提示词也没点名：按旧仓库执行稿追加零人物约束
+    assert!(prompt.starts_with("一个红卡
+【主体硬约束】纯场景空镜"), "{prompt}");
     assert!(request.validate().is_ok());
 
     let image_id = rt
@@ -466,8 +468,8 @@ fn end_to_end_scene_image() {
     assert_eq!(bodies.len(), 1, "应该只提交了一次");
     let body = &bodies[0];
     assert!(body.contains("\"model\":\"rsclaw-image-v3\""), "body={body}");
-    assert!(body.contains("\"prompt\":\"一个红卡\""), "body={body}");
-    assert!(body.contains("\"size\":\"720x1280\""), "body={body}");
+    assert!(body.contains("\"prompt\":\"一个红卡\\n【主体硬约束】"), "body={body}");
+    assert!(body.contains("\"size\":\"1080x1920\""), "body={body}");
     assert!(body.contains("\"quality\":\"medium\""), "body={body}");
     assert!(!body.contains("\"kind\""), "生图请求不是 kind 包裹的：{body}");
     drop(bodies);
@@ -485,7 +487,7 @@ fn end_to_end_scene_image() {
         .unwrap();
     assert_eq!(r.role, "scene");
     assert_eq!(r.file_path, img.file_path.clone().unwrap());
-    assert_eq!(r.label, "分镜画面");
+    assert_eq!(r.label, "分镜画面关键帧");
 
     let refs = rt.block_on(state.db.list_references("s1")).unwrap();
     assert_eq!(refs.len(), 1);

@@ -3,6 +3,9 @@
 //! 这一层不碰数据库也不碰网络，只做「业务语义 → 云端请求」的转换，
 //! 所以能脱离 Tauri 单独测。
 
+pub mod asset;
+pub mod h3;
+pub mod keyframe;
 pub mod merge;
 pub mod prompt;
 pub mod script;

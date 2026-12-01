@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 qishu_client.workspace = true
+regex.workspace = true
 schema.workspace = true
 serde.workspace = true
 serde_json.workspace = true

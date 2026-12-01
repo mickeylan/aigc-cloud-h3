@@ -8,6 +8,8 @@ import {
   type CharacterImage,
   type DramaView,
   type Episode,
+  type Location,
+  type LocationImage,
   type PlanInput,
 } from "../api";
 
@@ -281,7 +283,7 @@ export default function DramaPage({
           <div className="mb-3 flex items-center gap-2">
             <h2 className="text-sm font-semibold text-slate-100">角色</h2>
             <span className="text-xs text-slate-500">
-              档案审核通过才能生标准像；选定的标准像自动挂到该角色可见的每一镜，排在参考图第一位。
+              档案审核通过才能生标准像；选定的标准像自动挂到该角色可见的每一镜，排在参考图第一位。名字带「群众 / 路人」等的是群体角色：出 8–10 人群像，正文写到队伍、人群的镜也自动挂上。
             </span>
             <button
               className="btn ml-auto px-2 py-1 text-xs"
@@ -331,6 +333,201 @@ export default function DramaPage({
             </div>
           </div>
         </div>
+
+        <LocationPanel projectId={projectId} refreshKey={data?.episodes.map((e) => e.updated_at).join() ?? ""} onError={setError} />
+      </div>
+    </div>
+  );
+}
+
+/** 场景资产：照旧仓库「资产设定 · 场景」卡片。每个地点可生成多张空镜，人工「设为当前」后自动挂到同名地点的每一镜。 */
+function LocationPanel({
+  projectId,
+  refreshKey,
+  onError,
+}: {
+  projectId: string;
+  refreshKey: string;
+  onError: (e: string) => void;
+}) {
+  const [locations, setLocations] = useState<Location[]>([]);
+
+  const load = useCallback(async () => {
+    try {
+      setLocations(await api.listLocations(projectId));
+    } catch (e) {
+      onError(String(e));
+    }
+  }, [projectId, onError]);
+
+  useEffect(() => {
+    void load();
+  }, [load, refreshKey]);
+
+  return (
+    <div className="card">
+      <div className="mb-3 flex items-center gap-2">
+        <h2 className="text-sm font-semibold text-slate-100">🏞 场景 ({locations.length})</h2>
+        <span className="text-xs text-slate-500">
+          场景空镜参考图：设为当前后自动挂到地点同名的每一镜（角色标准像之后）。名称来自创作方案 locations 和分镜地点。
+        </span>
+      </div>
+      {locations.length === 0 && <p className="text-xs text-slate-500">创作方案或分镜里写了地点后会自动列出。</p>}
+      <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill,minmax(520px,1fr))" }}>
+        {locations.map((l) => (
+          <LocationCard key={l.id + l.updated_at} location={l} onChanged={load} onError={onError} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function LocationCard({
+  location,
+  onChanged,
+  onError,
+}: {
+  location: Location;
+  onChanged: () => Promise<void>;
+  onError: (e: string) => void;
+}) {
+  const [images, setImages] = useState<LocationImage[]>([]);
+  const [showVariants, setShowVariants] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [desc, setDesc] = useState(location.description);
+
+  const loadImages = useCallback(async () => {
+    try {
+      setImages(await api.listLocationImages(location.id));
+    } catch (e) {
+      onError(String(e));
+    }
+  }, [location.id, onError]);
+
+  useEffect(() => {
+    void loadImages();
+  }, [loadImages]);
+
+  // 空镜走 worker，有进展会发 task-update
+  useEffect(() => {
+    const un = listen("task-update", () => void loadImages());
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [loadImages]);
+
+  const run = async (f: () => Promise<unknown>) => {
+    try {
+      await f();
+      await onChanged();
+      await loadImages();
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+
+  const current = images.find((i) => i.id === location.selected_image_id) ?? null;
+  const busy = images.some((i) => i.status === "pending" || i.status === "running");
+  const lastFailed = [...images].reverse().find((i) => i.status === "failed");
+
+  return (
+    <div className="flex gap-3 rounded border border-ink-600 p-3">
+      <div className="w-[132px] shrink-0">
+        {current?.file_path ? (
+          <img src={fileSrc(current.file_path)} className="aspect-[3/4] w-full rounded object-cover" />
+        ) : (
+          <div className="flex aspect-[3/4] w-full items-center justify-center rounded bg-ink-700 text-xs text-slate-500">
+            暂无参考图
+          </div>
+        )}
+      </div>
+      <div className="min-w-0 flex-1 space-y-1.5 text-xs">
+        <div className="text-sm font-medium text-slate-100">{location.name}</div>
+        {editing ? (
+          <textarea className="field" rows={4} value={desc} onChange={(e) => setDesc(e.target.value)} />
+        ) : (
+          <p className="line-clamp-2 text-slate-400" title={location.description}>
+            📝 {location.description || "（没有环境描述，生成时只按场景名）"}
+          </p>
+        )}
+        {busy && <p className="text-amber-300">⏳ 栖枢参考图生成中</p>}
+        {!busy && lastFailed?.error && <p className="text-rose-300">{lastFailed.error}</p>}
+        <div className="flex flex-wrap gap-1">
+          <button
+            className="btn btn-primary px-2 py-0.5 text-xs"
+            disabled={busy || editing}
+            title="栖枢文生图，单张约 2–3 分钟，会计费"
+            onClick={() => void run(() => api.generateLocationImage(location.id))}
+          >
+            {busy ? "栖枢 生成中…" : images.length > 0 ? "栖枢 重生成参考图" : "栖枢 生成参考图"}
+          </button>
+          <button className="btn px-2 py-0.5 text-xs" onClick={() => setShowVariants((v) => !v)}>
+            参考图版本 ({images.length})
+          </button>
+          {editing ? (
+            <>
+              <button
+                className="btn px-2 py-0.5 text-xs"
+                onClick={() =>
+                  void run(async () => {
+                    await api.updateLocationDescription(location.id, desc);
+                    setEditing(false);
+                  })
+                }
+              >
+                保存
+              </button>
+              <button
+                className="btn px-2 py-0.5 text-xs"
+                onClick={() => {
+                  setDesc(location.description);
+                  setEditing(false);
+                }}
+              >
+                取消
+              </button>
+            </>
+          ) : (
+            <button className="btn px-2 py-0.5 text-xs" onClick={() => setEditing(true)}>
+              编辑
+            </button>
+          )}
+        </div>
+        {showVariants && (
+          <div className="space-y-1.5 border-t border-ink-600 pt-2">
+            <p className="text-slate-500">生成产生的历史版本。设为当前后自动挂到同名地点的分镜。</p>
+            {images.length === 0 && <p className="text-slate-500">还没有版本。</p>}
+            {[...images].reverse().map((img) => (
+              <div key={img.id} className="flex items-center gap-2">
+                {img.file_path ? (
+                  <img src={fileSrc(img.file_path)} className="h-[54px] w-[96px] shrink-0 rounded object-cover" />
+                ) : (
+                  <div className="flex h-[54px] w-[96px] shrink-0 items-center justify-center rounded bg-ink-700 text-slate-500">
+                    {img.status === "failed" ? "失败" : img.status === "cancelled" ? "已取消" : "生成中…"}
+                  </div>
+                )}
+                <span className="min-w-0 flex-1 truncate text-slate-500" title={img.prompt_sent ?? ""}>
+                  {img.size} · {img.created_at.slice(0, 16).replace("T", " ")}
+                </span>
+                {img.id === location.selected_image_id && <span className="rounded bg-emerald-950 px-1.5 text-emerald-300">当前</span>}
+                {img.status === "completed" && (
+                  <button
+                    className="btn px-2 py-0.5 text-xs"
+                    disabled={img.id === location.selected_image_id}
+                    onClick={() => void run(() => api.selectLocationImage(img.id))}
+                  >
+                    设为当前
+                  </button>
+                )}
+                {(img.status === "pending" || img.status === "running") && (
+                  <button className="btn px-2 py-0.5 text-xs" onClick={() => void run(() => api.cancelLocationImage(img.id))}>
+                    取消
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -350,6 +547,8 @@ function CharacterEditor({
   const [form, setForm] = useState<Character>(character);
   const [images, setImages] = useState<CharacterImage[]>([]);
   const dirty = JSON.stringify(form) !== JSON.stringify(character);
+  // 同后端 `script::is_group_name`
+  const isGroup = ["群众", "路人", "人群", "众人", "群演", "村民", "百姓", "围观", "观众"].some((w) => character.name.includes(w));
 
   const loadImages = useCallback(async () => {
     try {
@@ -443,7 +642,7 @@ function CharacterEditor({
 
       <div>
         <div className="mb-1 flex items-center gap-2">
-          <label className="label mb-0">标准像提示词</label>
+          <label className="label mb-0">{isGroup ? "群像提示词" : "标准像提示词"}</label>
           <button
             className="btn px-2 py-0.5 text-xs"
             onClick={() =>
@@ -477,9 +676,9 @@ function CharacterEditor({
           title={character.profile_status !== "approved" ? "档案审核通过后才能生成" : dirty ? "先保存修改" : ""}
           onClick={() => void run(() => api.generateCharacterPortrait(character.id))}
         >
-          生成标准像
+          {isGroup ? "生成群像" : "生成标准像"}
         </button>
-        <span className="text-xs text-slate-500">栖枢文生图，768x1344，单张约 2–3 分钟，会计费。</span>
+        <span className="text-xs text-slate-500">栖枢文生图，{isGroup ? "1344x768" : "768x1344"}，单张约 2–3 分钟，会计费。</span>
       </div>
 
       {images.length > 0 && (

@@ -628,3 +628,49 @@ pub async fn list_scene_characters(
 ) -> Result<Vec<schema::models::SceneCharacter>, String> {
     state.db.list_scene_characters(&scene_id).await.map_err(|e| e.to_string())
 }
+
+// ---------- 场景（地点）空镜 ----------
+
+/// 列出项目的场景资产；先按创作方案和分镜地点名补齐。
+#[tauri::command]
+pub async fn list_locations(state: State<'_, AppState>, project_id: String) -> Result<Vec<schema::models::Location>, String> {
+    drama::sync_locations(&state, &project_id).await
+}
+
+#[tauri::command]
+pub async fn update_location_description(state: State<'_, AppState>, id: String, description: String) -> Result<(), String> {
+    state.db.update_location_description(&id, description.trim(), &now_iso()).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn generate_location_image(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    if state.settings_snapshot().await.qishu_api_key.trim().is_empty() {
+        return Err("请先在设置里填写栖枢 API Key".into());
+    }
+    drama::generate_location_image(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn list_location_images(
+    state: State<'_, AppState>,
+    location_id: String,
+) -> Result<Vec<schema::models::LocationImage>, String> {
+    state.db.list_location_images(&location_id).await.map_err(|e| e.to_string())
+}
+
+/// 设为当前空镜并自动挂到同名地点的分镜。返回受影响的分镜数。
+#[tauri::command]
+pub async fn select_location_image(state: State<'_, AppState>, id: String) -> Result<usize, String> {
+    Ok(drama::select_location_image(&state, &id).await?.len())
+}
+
+#[tauri::command]
+pub async fn cancel_location_image(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    worker::cancel_location_image(&state, &id).await
+}
+
+/// AI 重新设计分镜画面提示词（旧仓库无参考图静止首帧链），写回分镜的画面提示词。
+#[tauri::command]
+pub async fn redesign_scene_image_prompt(state: State<'_, AppState>, scene_id: String) -> Result<String, String> {
+    drama::redesign_scene_image_prompt(&state, &scene_id).await
+}

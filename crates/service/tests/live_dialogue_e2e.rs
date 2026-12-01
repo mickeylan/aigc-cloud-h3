@@ -1,6 +1,6 @@
 //! 真实栖枢的**带台词视频**端到端测试（**默认不跑**，要显式加 `--ignored`）。
 //!
-//! 不另做配音：台词逐字拼进视频提示词（`script::video_prompt`），靠视频自带音轨说出来。
+//! 不另做配音：提交前由 MiniMax 写 H3 英文提示词，台词放进 `<d>`，靠视频自带音轨说出来。
 //! 这里提交一条 5 秒 480p、带音轨的视频，断言成片有音轨且不是静音。
 //! 台词说得对不对没法自动判，成片存到 `.local/live_dialogue.mp4` 人工听。
 //!
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use manju_core::script::{video_prompt, Dialogue};
+use manju_core::script::Dialogue;
 use manju_service::state::{AppState, Settings};
 use manju_service::worker;
 use schema::models::CandidateStatus;
@@ -48,6 +48,7 @@ fn live_real_qishu_speaks_the_dialogue() {
     let mut settings = Settings::default();
     assert!(settings.video_generate_audio, "默认要带音轨");
     settings.qishu_api_key = key;
+    settings.text_api_key = read_var("MINIMAX_API_KEY").expect("没有 MINIMAX_API_KEY（H3 提示词要用）");
     settings.video_resolution = "480p".into();
     settings.poll_interval_secs = 3;
     let state = AppState {
@@ -56,20 +57,28 @@ fn live_real_qishu_speaks_the_dialogue() {
         settings: Arc::new(tokio::sync::RwLock::new(settings)),
     };
 
-    let prompt = video_prompt(
-        "写字楼办公室，中年男老板站在办公桌后，拍了一下桌子，盯着镜头，中景，镜头固定",
-        &[Dialogue { character: "老板".into(), speech_type: "dialogue".into(), text: "你又迟到了！".into() }],
-    );
-    println!("视频提示词：\n{prompt}");
+    let content = "写字楼办公室，中年男老板站在办公桌后，拍了一下桌子，盯着镜头，中景，镜头固定";
+    let dialogues = [Dialogue { character: "老板".into(), speech_type: "dialogue".into(), text: "你又迟到了！".into() }];
     let now = manju_service::now_iso();
     rt.block_on(async {
         state.db.create_project("p1", "台词实测", "9:16", &now).await.unwrap();
-        state.db.create_scene("s1", "p1", 1, 0, "训话", &prompt, 5, &now).await.unwrap();
+        let draft = schema::models::SceneDraft {
+            id: "s1".into(),
+            title: "训话".into(),
+            prompt_zh: content.into(),
+            duration_secs: 5,
+            dialogues_json: serde_json::to_string(&dialogues).unwrap(),
+            props_json: "[]".into(),
+            ..Default::default()
+        };
+        let ep = state.db.upsert_episode("e1", "p1", 1, "训话", "", "", 5, 1, &now).await.unwrap();
+        state.db.replace_episode_scenes(&ep, "", "", &[draft], &now).await.unwrap();
     });
 
     let (request, sent) = rt.block_on(worker::build_request(&state, "s1")).unwrap();
     assert!(request.generate_audio);
-    assert!(sent.contains("老板 (S1) says: <d>[Chinese] 你又迟到了！</d>."), "{sent}");
+    println!("视频提示词：\n{sent}");
+    assert!(sent.contains("(S1) says: <d>[Chinese] 你又迟到了！</d>."), "{sent}");
     let candidate_id = rt.block_on(worker::create_pending_candidate(&state, "s1", &sent)).unwrap();
 
     let t0 = std::time::Instant::now();
