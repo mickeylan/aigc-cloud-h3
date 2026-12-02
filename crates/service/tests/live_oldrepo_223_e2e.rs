@@ -76,6 +76,12 @@ fn live_oldrepo_223_video() {
         std::fs::write(run.join("bindings.json"),serde_json::to_string_pretty(&evidence).unwrap()).unwrap();
         std::fs::write(run.join("prompt_sent.txt"),&sent).unwrap();
         println!("提示词完成 {}秒，绑定断言通过",started.elapsed().as_secs());
+        // 提示词验收阶段只跑文本链，明确在创建候选/提交视频之前返回。
+        if std::env::var("SHOT223_PROMPT_ONLY").as_deref() == Ok("1") {
+            assert!(!sent.contains("〔P") && !sent.contains("[P01]"));
+            println!("PROMPT_ONLY 完成；未创建视频候选、未提交视频任务");
+            return;
+        }
         let id=worker::create_pending_candidate(&state,"s223",&sent).await.unwrap();
         for _ in 0..120 {
             let actions=worker::tick(&state,None).await;

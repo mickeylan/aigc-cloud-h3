@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use schema::models::ReferenceRole;
+use schema::models::{ReferenceRole, StoryboardTarget};
 
 use crate::prompt::{is_keyframe, PreparedReference};
 use crate::script::Dialogue;
@@ -123,7 +123,7 @@ impl H3Scene<'_> {
     fn scenes(&self) -> Vec<(&str, usize)> {
         self.references
             .iter()
-            .filter(|r| r.role == ReferenceRole::Scene && !r.label.trim().is_empty() && !is_keyframe(&r.label))
+            .filter(|r| r.role == ReferenceRole::Scene && r.storyboard_target.is_none() && !r.label.trim().is_empty() && !is_keyframe(&r.label))
             .map(|r| (r.label.trim(), r.picture_index))
             .collect()
     }
@@ -713,6 +713,13 @@ fn character_sheet_kind(label: &str) -> (&'static str, &'static str) {
 /// 旧仓库 `englishH3ReferenceDescription` / `h3VideoSubjects` 里本仓库用得到的几类。
 fn definition(r: &PreparedReference) -> String {
     let p = r.picture_index;
+    if let Some(target) = r.storyboard_target {
+        return match target {
+            StoryboardTarget::Start => format!("<Picture {p}> establishes the exact full-frame opening composition and state at 0.00 seconds."),
+            StoryboardTarget::End => format!("<Picture {p}> provides an ending-state reference; use it as guidance rather than a mandatory exact final frame."),
+            StoryboardTarget::Keyframe => format!("<Picture {p}> provides a composition and action-state reference for the user-selected moment: {}. It does not define the opening state.", r.moment),
+        };
+    }
     if r.role == ReferenceRole::Scene && is_keyframe(&r.label) {
         return format!("<Picture {p}> provides a generic important-moment full-frame composition and action-state reference; its time is unspecified and it does not define the opening state.");
     }
@@ -928,6 +935,9 @@ fn bindings(s: &H3Scene) -> String {
         .iter()
         .map(|r| {
             let p = r.picture_index;
+            if let Some(target) = r.storyboard_target {
+                return format!("- <Picture {p}>：用户指定{}参考；{}", target.label(), r.moment);
+            }
             match (r.role, r.name.as_deref()) {
                 (ReferenceRole::Subject, Some(name)) if is_group(r) => format!(
                     "- <Picture {p}>：群体「{name}」群像（只代表这群人的年代与衣着基调；场景剧情里的队伍、人群、众人都指它，写到时逐字写「{name}」；正文写成长相、衣着各不相同的多名成员，不得写成同一个人或统一服装）"
@@ -1088,6 +1098,8 @@ mod tests {
             label: format!("{name} 标准像"),
             data_uri: "data:image/png;base64,A".into(),
             name: Some(name.into()),
+            storyboard_target: None,
+            moment: String::new(),
         }
     }
 
@@ -1472,6 +1484,8 @@ mod tests {
             label: label.into(),
             data_uri: "data:image/png;base64,A".into(),
             name: None,
+            storyboard_target: None,
+            moment: String::new(),
         };
         let refs = [portrait(1, "李小虎"), scene_ref(2, "三马路街面"), scene_ref(3, "分镜画面关键帧")];
         let s = scene(&refs, &[], &[]);

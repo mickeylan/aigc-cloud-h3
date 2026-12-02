@@ -236,4 +236,20 @@ pub const VERSIONED_MIGRATIONS: &[(i64, &str)] = &[
     ALTER TABLE scene_references ADD COLUMN location_id TEXT REFERENCES locations(id) ON DELETE CASCADE;
     "#,
     ),
+    // v5：分镜图的目标瞬间（首帧 / 关键帧 / 结束状态）。
+    // 旧数据全是静止首帧链，所以既有画面与提示词一律回填 start；新行必须显式写明用途。
+    (
+        5,
+        r#"
+    ALTER TABLE scenes ADD COLUMN storyboard_target TEXT NOT NULL DEFAULT 'start';
+    ALTER TABLE scenes ADD COLUMN storyboard_moment TEXT NOT NULL DEFAULT '';
+    ALTER TABLE scenes ADD COLUMN image_prompt_target TEXT NOT NULL DEFAULT 'start';
+    ALTER TABLE scenes ADD COLUMN image_prompt_moment TEXT NOT NULL DEFAULT '';
+    ALTER TABLE scene_images ADD COLUMN target TEXT NOT NULL DEFAULT '';
+    ALTER TABLE scene_images ADD COLUMN moment TEXT NOT NULL DEFAULT '';
+    ALTER TABLE scene_references ADD COLUMN storyboard_target TEXT NOT NULL DEFAULT '';
+    ALTER TABLE scene_references ADD COLUMN moment TEXT NOT NULL DEFAULT '';
+    UPDATE scene_images SET target = 'start' WHERE target = '';
+    "#,
+    ),
 ];

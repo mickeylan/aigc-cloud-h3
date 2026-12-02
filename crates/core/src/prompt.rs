@@ -9,7 +9,7 @@
 //! - 栖枢认这些标记（2026-11-23 实测：`<Picture N>` 与 `references[]` 顺序一一对应），
 //!   所以客户端拼好之后逐字提交，不做二次改写。
 
-use schema::models::ReferenceRole;
+use schema::models::{ReferenceRole, StoryboardTarget};
 
 /// 一张参考图的输入。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,16 +21,34 @@ pub struct RefInput {
     pub data_uri: String,
     /// 角色标准像对应的角色名：正文里的这个名字会换成 `<Subject N>`。
     pub name: Option<String>,
+    /// 分镜图派生参考图的目标瞬间；`None` = 不是分镜图。
+    pub storyboard_target: Option<StoryboardTarget>,
+    /// 关键帧的用户指定瞬间（仅 keyframe 非空）。
+    pub moment: String,
 }
 
 impl RefInput {
     pub fn new(role: ReferenceRole, label: impl Into<String>, data_uri: impl Into<String>) -> Self {
-        Self { role, label: label.into(), data_uri: data_uri.into(), name: None }
+        Self {
+            role,
+            label: label.into(),
+            data_uri: data_uri.into(),
+            name: None,
+            storyboard_target: None,
+            moment: String::new(),
+        }
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         self.name = (!name.trim().is_empty()).then(|| name.trim().to_string());
+        self
+    }
+
+    /// 标明这张图是哪个目标瞬间的分镜图。视频用法由它决定，不看标签文字。
+    pub fn with_storyboard(mut self, target: StoryboardTarget, moment: impl Into<String>) -> Self {
+        self.storyboard_target = Some(target);
+        self.moment = moment.into();
         self
     }
 }
@@ -55,6 +73,10 @@ pub struct PreparedReference {
     pub label: String,
     pub data_uri: String,
     pub name: Option<String>,
+    /// 分镜图派生参考图的目标瞬间；`None` = 不是分镜图。
+    pub storyboard_target: Option<StoryboardTarget>,
+    /// 关键帧的用户指定瞬间（仅 keyframe 非空）。
+    pub moment: String,
 }
 
 /// 拼装失败。
@@ -67,29 +89,40 @@ pub enum PrepareError {
 }
 
 /// 分镜画面关键帧：栖枢只认 subject / scene / style，关键帧以 `scene` 角色提交，靠标签里的「关键帧」区分。
+/// 仅用于旧数据兼容；新数据一律看 [`PreparedReference::storyboard_target`]。
 pub fn is_keyframe(label: &str) -> bool {
     label.contains("关键帧")
+}
+
+/// 分镜图派生的参考图（不分首帧/关键帧/结束状态）。用于旧数据兼容与排序。
+pub fn is_storyboard_image(label: &str) -> bool {
+    label.starts_with("分镜画面")
 }
 
 /// 把参考图按规则编号并生成引用块。
 ///
 /// 规则：
-/// 1. 角色（subject）排前面，其次场景，再次画风，分镜关键帧最后；首帧不参与编号。
+/// 1. 角色（subject）排前面，其次场景，再次画风，分镜图最后；旧无用途元数据首帧不参与编号。
 ///    —— 旧仓库里身份图优先、关键帧压尾（`sceneVideoReferenceFiles`），同级按用户 ↑↓ 顺序。
 /// 2. 编号从 1 开始，顺序即 `<Picture N>`。
 /// 3. 每个角色参考图额外得到一个 `<Subject N>`（角色序号独立连续）。
 pub fn number_references(refs: &[RefInput]) -> Result<(Vec<PreparedReference>, Vec<String>), PrepareError> {
     let mut ordered: Vec<&RefInput> = refs
         .iter()
-        .filter(|r| r.role != ReferenceRole::StartFrame)
+        .filter(|r| r.role != ReferenceRole::StartFrame || r.storyboard_target == Some(StoryboardTarget::Start))
         .collect();
-    // 稳定排序：subject(0) → scene(1) → style(2) → 关键帧(3)，同级保持原顺序
-    ordered.sort_by_key(|r| match r.role {
-        ReferenceRole::Subject => 0,
-        ReferenceRole::Scene if is_keyframe(&r.label) => 3,
-        ReferenceRole::Scene => 1,
-        ReferenceRole::Style => 2,
-        ReferenceRole::StartFrame => 3,
+    // 稳定排序：subject(0) → scene(1) → style(2) → 分镜图(3)，同级保持原顺序。
+    // 分镜图（首帧/关键帧/结束状态）一律压尾；显式首帧同时走Picture与frames.start（用户223镜验证组合）。
+    ordered.sort_by_key(|r| {
+        if r.storyboard_target.is_some() || is_storyboard_image(&r.label) || is_keyframe(&r.label) {
+            return 3;
+        }
+        match r.role {
+            ReferenceRole::Subject => 0,
+            ReferenceRole::Scene => 1,
+            ReferenceRole::Style => 2,
+            ReferenceRole::StartFrame => 3,
+        }
     });
 
     let mut prepared = Vec::new();
@@ -113,10 +146,13 @@ pub fn number_references(refs: &[RefInput]) -> Result<(Vec<PreparedReference>, V
         }
         prepared.push(PreparedReference {
             picture_index,
-            role: r.role,
+            // 用户验证的首帧组合：压尾 Picture 同时进入 frames.start；普通旧首帧仍只走 frames.start。
+            role: if r.role == ReferenceRole::StartFrame { ReferenceRole::Scene } else { r.role },
             label: r.label.clone(),
             data_uri: r.data_uri.clone(),
             name: r.name.clone(),
+            storyboard_target: r.storyboard_target,
+            moment: r.moment.clone(),
         });
     }
     Ok((prepared, subject_lines))
@@ -278,6 +314,21 @@ mod tests {
 
     fn d(n: &str) -> String {
         format!("data:image/png;base64,{n}")
+    }
+
+    #[test]
+    fn storyboard_start_is_last_picture_and_explicit_start() {
+        let refs = vec![
+            RefInput::new(ReferenceRole::StartFrame, "分镜画面首帧", d("S")).with_storyboard(StoryboardTarget::Start, ""),
+            RefInput::new(ReferenceRole::Subject, "人物", d("A")),
+            RefInput::new(ReferenceRole::Scene, "街道", d("B")),
+        ];
+        let out = prepare_video("test", &refs).unwrap();
+        assert_eq!(out.references.len(), 3);
+        assert_eq!(out.references[2].role, ReferenceRole::Scene);
+        assert_eq!(out.references[2].picture_index, 3);
+        assert_eq!(out.references[2].data_uri, d("S"));
+        assert_eq!(out.start_frame, Some(d("S")));
     }
 
     #[test]

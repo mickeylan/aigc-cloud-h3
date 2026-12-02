@@ -46,11 +46,15 @@ impl Db {
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
-            .connect_with(opts)
+            .connect_with(opts.clone())
             .await?;
         let db = Self { pool };
         db.migrate().await?;
-        Ok(db)
+        // ALTER TABLE 后丢弃旧连接的 schema/列元数据缓存；多版本老库升级时
+        // SQLite 自动重编译 SELECT *，sqlx 仍可能持有旧列数量而发生越界。
+        db.pool.close().await;
+        let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
+        Ok(Self { pool })
     }
 
     /// 内存库，给测试用。
@@ -228,14 +232,80 @@ impl Db {
         Ok(())
     }
 
-    pub async fn update_scene_image_prompt(&self, id: &str, image_prompt: &str, now: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE scenes SET image_prompt = ?, updated_at = ? WHERE id = ?")
-            .bind(image_prompt)
-            .bind(now)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+    /// 写回画面提示词，同时记下它是按哪个目标瞬间写的。
+    /// 设计提示词就等于确认了当前目标，所以两处一起写。
+    pub async fn update_scene_image_prompt(
+        &self,
+        id: &str,
+        image_prompt: &str,
+        target: &str,
+        moment: &str,
+        now: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE scenes SET image_prompt = ?, image_prompt_target = ?, image_prompt_moment = ?,
+                    storyboard_target = ?, storyboard_moment = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(image_prompt)
+        .bind(target)
+        .bind(moment)
+        .bind(target)
+        .bind(moment)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    /// 切换目标瞬间。旧画面提示词原样保留（留着对账），但它的 `image_prompt_target`
+    /// 会和新目标对不上，生图时会被拒绝，直到用户按新目标重新设计。
+    pub async fn set_scene_storyboard_target(
+        &self,
+        id: &str,
+        target: &str,
+        moment: &str,
+        now: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE scenes SET storyboard_target = ?, storyboard_moment = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(target)
+        .bind(moment)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 目标瞬间变了以后，旧选图和它派生的视频参考图都不再对应当前目标：
+    /// 全部撤掉，等用户重新选。返回是否真的清掉过东西。
+    pub async fn reset_storyboard_links(&self, scene_id: &str, now: &str) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let had_selected: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scene_images WHERE scene_id = ? AND selected = 1",
+        )
+        .bind(scene_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let had_ref: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scene_references WHERE scene_id = ? AND storyboard_target != ''",
+        )
+        .bind(scene_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE scene_images SET selected = 0, updated_at = ? WHERE scene_id = ?")
+            .bind(now)
+            .bind(scene_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM scene_references WHERE scene_id = ? AND storyboard_target != ''")
+            .bind(scene_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(had_selected > 0 || had_ref > 0)
     }
 
     pub async fn update_scene_title(&self, id: &str, title: &str, now: &str) -> Result<(), DbError> {
@@ -331,6 +401,64 @@ impl Db {
             created_at: now.into(),
             character_id: None,
             location_id: None,
+            storyboard_target: String::new(),
+            moment: String::new(),
+        })
+    }
+
+    /// 挂分镜图派生的参考图。**同一镜只保留一张**：先删旧的分镜图参考，再插新的。
+    ///
+    /// `storyboard_target` 决定视频里怎么用（首帧 → `frames.start`；关键帧/结束状态 → `references[]`），
+    /// 不再靠标签文字猜。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_storyboard_reference(
+        &self,
+        id: &str,
+        scene_id: &str,
+        role: &str,
+        file_path: &str,
+        label: &str,
+        target: &str,
+        moment: &str,
+        now: &str,
+    ) -> Result<SceneReference, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM scene_references WHERE scene_id = ? AND storyboard_target != ''")
+            .bind(scene_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO scene_references (id, scene_id, ord, role, file_path, label, created_at, storyboard_target, moment)
+             VALUES (?, ?, 1000000, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(scene_id)
+        .bind(role)
+        .bind(file_path)
+        .bind(label)
+        .bind(now)
+        .bind(target)
+        .bind(moment)
+        .execute(&mut *tx)
+        .await?;
+        reorder_references(&mut tx, scene_id).await?;
+        let ord: i64 = sqlx::query_scalar("SELECT ord FROM scene_references WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(SceneReference {
+            id: id.into(),
+            scene_id: scene_id.into(),
+            ord,
+            role: role.into(),
+            file_path: file_path.into(),
+            label: label.into(),
+            created_at: now.into(),
+            character_id: None,
+            location_id: None,
+            storyboard_target: target.into(),
+            moment: moment.into(),
         })
     }
 
@@ -526,20 +654,61 @@ impl Db {
         scene_id: &str,
         provider: &str,
         prompt_sent: &str,
+        target: &str,
+        moment: &str,
         size: &str,
         quality: &str,
         now: &str,
     ) -> Result<SceneImage, DbError> {
         sqlx::query(
-            "INSERT INTO scene_images (id, scene_id, provider, status, prompt_sent, size, quality, selected, created_at, updated_at)
-             VALUES (?, ?, ?, 'pending', ?, ?, ?, 0, ?, ?)",
+            "INSERT INTO scene_images (id, scene_id, provider, status, prompt_sent, target, moment, size, quality, selected, created_at, updated_at)
+             VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, 0, ?, ?)",
         )
         .bind(id)
         .bind(scene_id)
         .bind(provider)
         .bind(prompt_sent)
+        .bind(target)
+        .bind(moment)
         .bind(size)
         .bind(quality)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        self.get_image(id).await
+    }
+
+    /// 导入一张本地图片（拷贝由调用方完成），直接落成 `completed`。
+    ///
+    /// 不能复用 [`Db::create_image`] + [`Db::complete_image`]：`pending` 会被
+    /// `list_active_images` 当成「还没提交」，worker 下一轮就会调栖枢生图；
+    /// 导入行没有云端任务，绝不能出现在那个状态里。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_image(
+        &self,
+        id: &str,
+        scene_id: &str,
+        provider: &str,
+        file_path: &str,
+        target: &str,
+        moment: &str,
+        width: i64,
+        height: i64,
+        now: &str,
+    ) -> Result<SceneImage, DbError> {
+        sqlx::query(
+            "INSERT INTO scene_images (id, scene_id, provider, file_path, target, moment, status, width, height, selected, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, 0, ?, ?)",
+        )
+        .bind(id)
+        .bind(scene_id)
+        .bind(provider)
+        .bind(file_path)
+        .bind(target)
+        .bind(moment)
+        .bind(width)
+        .bind(height)
         .bind(now)
         .bind(now)
         .execute(&self.pool)

@@ -32,6 +32,26 @@ pub fn system_prompt() -> &'static str {
     SYSTEM.trim_end()
 }
 
+/// 用户指定目标瞬间；旧静止分镜规则保留，时间选择由用户控制而非模型挑选。
+pub fn target_prompts(s: &KeyframeScene, target: &str, moment: &str) -> Result<(String, String), String> {
+    let rule = match target {
+        "start" => "首帧：只画本镜开始时、主要动作尚未展开的起始状态；不得把后续动作结果提前。",
+        "end" => "尾帧：只画本镜剧情已经完成时的最终状态；不得继续推进剧情。",
+        "keyframe" => "关键帧：只画用户指定的动作瞬间，不得自行换成其他精彩时刻。",
+        _ => return Err("画面用途只能是首帧、尾帧或关键帧".into()),
+    };
+    if target == "keyframe" && moment.trim().is_empty() {
+        return Err("请说明关键帧要定格的剧情瞬间".into());
+    }
+    let system = system_prompt()
+        .replace("single static opening-keyframe", "single static user-selected narrative frame")
+        .replace("Use only supplied opening-keyframe visual facts.", "Use the supplied plot only to resolve the user-selected instant. The selected instant overrides any suggestion to choose the most informative instant.");
+    let user = user_prompt(s)
+        .replace("输出一个静止首帧的最终画面描述", "输出用户指定时刻的一张静止画面描述")
+        .replace("Opening-keyframe visual facts (the only Shot facts allowed):", "Authoritative plot (context, not an action sequence to draw):");
+    Ok((system, format!("{user}\n\n【用户指定画面用途（优先）】\n{rule}\n用户补充的瞬间要求：{}\n只提取该瞬间实际可见的角色、站位、持物、姿态和环境，不能把多个阶段拼在一张图里。", moment.trim())))
+}
+
 /// 旧仓库 `assetContextForScene`。
 fn asset_context(assets: &[(String, String, String)]) -> String {
     if assets.is_empty() {
@@ -354,6 +374,22 @@ pub fn keyframe_size(aspect_ratio: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 用户目标覆盖自动挑瞬间且不混用首尾() {
+        let s = KeyframeScene { genre: "江湖", style: "写实", location: "老街", props: &[], content: "三毛举刀，歪嘴倒下，三毛扛人跑远。", has_characters: true, aspect_ratio: "16:9", assets: &[] };
+        for (target, word) in [("start", "首帧："), ("end", "尾帧："), ("keyframe", "关键帧：")] {
+            let (system, user) = target_prompts(&s, target, "三毛举刀尚未落下").unwrap();
+            assert!(user.contains(word));
+            assert!(user.contains(s.content));
+            assert!(!system.contains("single static opening-keyframe"));
+            assert!(system.contains("selected instant overrides"));
+            assert!(system.contains("body orientation, support foot and weight"));
+            assert!(!user.contains("Opening-keyframe visual facts"));
+        }
+        assert!(target_prompts(&s, "keyframe", "  ").is_err());
+        assert!(target_prompts(&s, "unknown", "").is_err());
+    }
 
     #[test]
     fn 系统和用户提示词是旧仓库原文() {

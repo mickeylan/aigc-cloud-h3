@@ -361,6 +361,20 @@ pub async fn cancel_candidate(state: State<'_, AppState>, id: String) -> Result<
 }
 
 #[tauri::command]
+pub async fn video_frame_info(
+    state: State<'_, AppState>, candidate_id: String,
+) -> Result<drama::VideoFrameInfo, String> {
+    drama::video_frame_info(&state, &candidate_id).await
+}
+
+#[tauri::command]
+pub async fn extract_video_frame(
+    state: State<'_, AppState>, candidate_id: String, time_secs: f64, target: String, moment: String,
+) -> Result<SceneImage, String> {
+    drama::extract_video_frame(&state, &candidate_id, time_secs, &target, &moment).await
+}
+
+#[tauri::command]
 pub async fn list_tasks(state: State<'_, AppState>) -> Result<Vec<Task>, String> {
     state.db.list_tasks(50).await.map_err(|e| e.to_string())
 }
@@ -408,6 +422,13 @@ pub async fn generate_scene_image(
 }
 
 #[tauri::command]
+pub async fn import_scene_image_bytes(
+    state: State<'_, AppState>, scene_id: String, bytes: Vec<u8>,
+) -> Result<SceneImage, String> {
+    drama::import_scene_image_bytes(&state, &scene_id, &bytes).await
+}
+
+#[tauri::command]
 pub async fn list_scene_images(
     state: State<'_, AppState>,
     scene_id: String,
@@ -432,6 +453,16 @@ pub async fn use_scene_image_as_reference(
     id: String,
 ) -> Result<SceneReference, String> {
     worker::use_image_as_reference(&state, &id).await
+}
+
+/// 导入用户本地图片为一张分镜画面候选（拷贝进项目资产目录）。
+#[tauri::command]
+pub async fn import_scene_image(
+    state: State<'_, AppState>,
+    scene_id: String,
+    file_path: String,
+) -> Result<SceneImage, String> {
+    drama::import_scene_image(&state, &scene_id, &file_path).await
 }
 
 // ---------- 合成 ----------
@@ -669,8 +700,25 @@ pub async fn cancel_location_image(state: State<'_, AppState>, id: String) -> Re
     worker::cancel_location_image(&state, &id).await
 }
 
-/// AI 重新设计分镜画面提示词（旧仓库无参考图静止首帧链），写回分镜的画面提示词。
+/// 上传/生成前保存目标用途；既有图片候选保持自己的来源用途。
 #[tauri::command]
-pub async fn redesign_scene_image_prompt(state: State<'_, AppState>, scene_id: String) -> Result<String, String> {
-    drama::redesign_scene_image_prompt(&state, &scene_id).await
+pub async fn set_scene_storyboard_target(
+    state: State<'_, AppState>, scene_id: String, target: String, moment: String,
+) -> Result<(), String> {
+    let target = schema::models::StoryboardTarget::parse(&target).ok_or("未知分镜画面用途")?;
+    let moment = target.normalize_moment(&moment)?;
+    state.db.get_scene(&scene_id).await.map_err(|e| e.to_string())?;
+    state.db.set_scene_storyboard_target(&scene_id, target.as_str(), &moment, &manju_service::now_iso()).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 按用户指定的目标瞬间重新设计分镜画面提示词，并记录提示词来源。
+#[tauri::command]
+pub async fn redesign_scene_image_prompt(
+    state: State<'_, AppState>,
+    scene_id: String,
+    target: String,
+    moment: String,
+) -> Result<String, String> {
+    drama::redesign_scene_image_prompt_for_target(&state, &scene_id, &target, &moment).await
 }

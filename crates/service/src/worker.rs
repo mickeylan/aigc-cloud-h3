@@ -418,6 +418,9 @@ async fn request_with_prompt(
         }
         let data_uri = file_to_data_uri(std::path::Path::new(&r.file_path))?;
         let mut input = manju_core::RefInput::new(role, r.label.clone(), data_uri);
+        if let Some(target) = schema::models::StoryboardTarget::parse(&r.storyboard_target) {
+            input = input.with_storyboard(target, r.moment.clone());
+        }
         // 自动挂的标准像带角色名：正文里的名字会换成 <Subject N>
         if let Some(cid) = &r.character_id {
             if let Ok(c) = state.db.get_character(cid).await {
@@ -430,11 +433,15 @@ async fn request_with_prompt(
     for r in &refs {
         if r.role() == schema::models::ReferenceRole::StartFrame {
             let data_uri = file_to_data_uri(std::path::Path::new(&r.file_path))?;
-            inputs.push(manju_core::RefInput::new(
+            let mut input = manju_core::RefInput::new(
                 schema::models::ReferenceRole::StartFrame,
                 r.label.clone(),
                 data_uri,
-            ));
+            );
+            if let Some(target) = schema::models::StoryboardTarget::parse(&r.storyboard_target) {
+                input = input.with_storyboard(target, r.moment.clone());
+            }
+            inputs.push(input);
         }
     }
 
@@ -617,6 +624,11 @@ pub async fn build_image_request(
         .map_err(|e| e.to_string())?;
     let settings = state.settings_snapshot().await;
 
+    // 用途变更后不能把旧首帧提示词冒充尾帧/关键帧，后端同样拦截。
+    if scene.storyboard_target != scene.image_prompt_target
+        || scene.storyboard_moment != scene.image_prompt_moment {
+        return Err("分镜画面用途已改变，请先重新生成画面提示词".into());
+    }
     // 剧本产出的静态画面提示词优先；视频提示词描述的是动作，给文生图次之
     let mut prompt = scene.image_prompt.trim().to_string();
     if prompt.is_empty() {
@@ -750,10 +762,21 @@ pub async fn create_pending_image(
     size: &str,
     quality: &str,
 ) -> Result<String, String> {
+    let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
     let id = new_id();
     state
         .db
-        .create_image(&id, scene_id, "qishu", prompt_sent, size, quality, &now_iso())
+        .create_image(
+            &id,
+            scene_id,
+            "qishu",
+            prompt_sent,
+            &scene.storyboard_target,
+            &scene.storyboard_moment,
+            size,
+            quality,
+            &now_iso(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(id)
@@ -792,15 +815,22 @@ pub async fn use_image_as_reference(
     if !std::path::Path::new(&path).exists() {
         return Err(format!("画面文件不存在：{path}"));
     }
+    let target = image
+        .storyboard_target()
+        .ok_or_else(|| "这张画面没有有效的分镜目标，不能用于视频".to_string())?;
+    let moment = target.normalize_moment(&image.moment)?;
+    let role = if target == schema::models::StoryboardTarget::Start { "start_frame" } else { "scene" };
+    let label = format!("分镜画面{}", target.label());
     let ref_row = state
         .db
-        .add_reference(
+        .set_storyboard_reference(
             &crate::utils::new_id(),
             &image.scene_id,
-            "scene",
+            role,
             &path,
-            // 标签带「关键帧」：H3 编号排最后，并按旧仓库关键帧定义绑定
-            "分镜画面关键帧",
+            &label,
+            target.as_str(),
+            &moment,
             &crate::utils::now_iso(),
         )
         .await

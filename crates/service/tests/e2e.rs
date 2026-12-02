@@ -481,13 +481,14 @@ fn end_to_end_scene_image() {
         assert_eq!(imgs.iter().filter(|i| i.selected == 1).count(), 1);
     });
 
-    // 当参考图：角色是 scene，指向同一个文件
+    // 新需求：默认首帧走 start_frame，不能再作为普通关键帧 scene 参考。
     let r = rt
         .block_on(worker::use_image_as_reference(&state, &image_id))
         .unwrap();
-    assert_eq!(r.role, "scene");
+    assert_eq!(r.role, "start_frame");
+    assert_eq!(r.storyboard_target, "start");
     assert_eq!(r.file_path, img.file_path.clone().unwrap());
-    assert_eq!(r.label, "分镜画面关键帧");
+    assert_eq!(r.label, "分镜画面首帧");
 
     let refs = rt.block_on(state.db.list_references("s1")).unwrap();
     assert_eq!(refs.len(), 1);

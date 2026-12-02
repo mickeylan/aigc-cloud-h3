@@ -25,6 +25,10 @@ export interface Scene {
   updated_at: string;
   /** 剧本产出的静态画面提示词；非空时生图优先用它 */
   image_prompt: string;
+  storyboard_target: StoryboardTarget;
+  storyboard_moment: string | null;
+  image_prompt_target: StoryboardTarget | null;
+  image_prompt_moment: string | null;
   location: string;
   props_json: string;
   dialogues_json: string;
@@ -92,6 +96,8 @@ export interface Task {
   updated_at: string;
 }
 
+export type StoryboardTarget = "start" | "end" | "keyframe";
+
 /** 分镜画面（生图候选） */
 export interface SceneImage {
   id: string;
@@ -105,6 +111,8 @@ export interface SceneImage {
   prompt_sent: string | null;
   size: string | null;
   quality: string | null;
+  target: StoryboardTarget;
+  moment: string | null;
   width: number | null;
   height: number | null;
   selected: number;
@@ -258,13 +266,26 @@ export const api = {
   listCandidates: (sceneId: string) => invoke<VideoCandidate[]>("list_candidates", { sceneId }),
   selectCandidate: (id: string) => invoke<void>("select_candidate", { id }),
   cancelCandidate: (id: string) => invoke<void>("cancel_candidate", { id }),
+  videoFrameInfo: (candidateId: string) =>
+    invoke<{ duration_secs: number; fps: number | null }>("video_frame_info", { candidateId }),
+  extractVideoFrame: (candidateId: string, timeSecs: number, target: StoryboardTarget, moment: string) =>
+    invoke<SceneImage>("extract_video_frame", { candidateId, timeSecs, target, moment }),
 
   listTasks: () => invoke<Task[]>("list_tasks"),
   mergeProject: (projectId: string) => invoke<string>("merge_project", { projectId }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
 
+  setSceneStoryboardTarget: (sceneId: string, target: StoryboardTarget, moment: string | null) =>
+    invoke<void>("set_scene_storyboard_target", { sceneId, target, moment: moment ?? "" }),
   generateSceneImage: (sceneId: string) =>
     invoke<GenerateImageResult>("generate_scene_image", { sceneId }),
+  /** 上传本地图片：拷贝进项目资产目录，成为一张 completed 候选 */
+  importSceneImage: (sceneId: string, filePath: string) =>
+    invoke<SceneImage>("import_scene_image", { sceneId, filePath }),
+  importSceneImageBytes: async (sceneId: string, blob: Blob) => {
+    if (blob.size > 32 * 1024 * 1024) throw new Error("图片超过32MB");
+    return invoke<SceneImage>("import_scene_image_bytes", { sceneId, bytes: Array.from(new Uint8Array(await blob.arrayBuffer())) });
+  },
   listSceneImages: (sceneId: string) => invoke<SceneImage[]>("list_scene_images", { sceneId }),
   selectSceneImage: (id: string) => invoke<void>("select_scene_image", { id }),
   cancelSceneImage: (id: string) => invoke<void>("cancel_scene_image", { id }),
@@ -300,8 +321,8 @@ export const api = {
     invoke<LocationImage[]>("list_location_images", { locationId }),
   selectLocationImage: (id: string) => invoke<number>("select_location_image", { id }),
   cancelLocationImage: (id: string) => invoke<void>("cancel_location_image", { id }),
-  redesignSceneImagePrompt: (sceneId: string) =>
-    invoke<string>("redesign_scene_image_prompt", { sceneId }),
+  redesignSceneImagePrompt: (sceneId: string, target: StoryboardTarget, moment: string | null) =>
+    invoke<string>("redesign_scene_image_prompt", { sceneId, target, moment: moment ?? "" }),
 };
 
 /** 本地文件路径转成能播放/显示的 URL。 */

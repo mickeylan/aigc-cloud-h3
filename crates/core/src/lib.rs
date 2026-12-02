@@ -5,6 +5,7 @@
 
 pub mod asset;
 pub mod h3;
+pub mod image;
 pub mod keyframe;
 pub mod merge;
 pub mod prompt;

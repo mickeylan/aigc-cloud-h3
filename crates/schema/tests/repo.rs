@@ -151,10 +151,11 @@ async fn scene_images_lifecycle() {
     db.create_scene("s1", "p1", 1, 0, "镜一", "提示词", 5, &now()).await.unwrap();
 
     let img = db
-        .create_image("i1", "s1", "qishu", "一个红卡", "1280x720", "low", &now())
+        .create_image("i1", "s1", "qishu", "一个红卡", "start", "", "1280x720", "low", &now())
         .await
         .unwrap();
     assert_eq!(img.status, "pending");
+    assert_eq!(img.target, "start");
     assert!(img.file_path.is_none());
 
     db.update_image_job("i1", "job_1", Some("https://x/img"), &now()).await.unwrap();
@@ -171,7 +172,7 @@ async fn scene_images_lifecycle() {
     assert_eq!(img.height, Some(720));
 
     // 多候选 + 只允许一个 selected
-    db.create_image("i2", "s1", "qishu", "p2", "1280x720", "low", &now()).await.unwrap();
+    db.create_image("i2", "s1", "qishu", "p2", "start", "", "1280x720", "low", &now()).await.unwrap();
     db.select_image("i1", &now()).await.unwrap();
     db.select_image("i2", &now()).await.unwrap();
     let imgs = db.list_images("s1").await.unwrap();
@@ -180,11 +181,69 @@ async fn scene_images_lifecycle() {
 }
 
 #[tokio::test]
+async fn storyboard_target_lifecycle() {
+    use schema::models::StoryboardTarget;
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.create_project("p1", "项目", "16:9", &now()).await.unwrap();
+    db.create_scene("s1", "p1", 1, 0, "镜一", "提示词", 5, &now()).await.unwrap();
+
+    // 默认首帧；没有提示词时不算过期
+    let s = db.get_scene("s1").await.unwrap();
+    assert_eq!(s.storyboard_target(), StoryboardTarget::Start);
+    assert!(s.image_prompt_matches_target());
+
+    // 按关键帧写稿：目标与瞬间一起记下
+    db.update_scene_image_prompt("s1", "她转身的瞬间", "keyframe", "她转身", &now())
+        .await
+        .unwrap();
+    let s = db.get_scene("s1").await.unwrap();
+    assert_eq!(s.storyboard_target(), StoryboardTarget::Keyframe);
+    assert_eq!(s.storyboard_moment, "她转身");
+    assert!(s.image_prompt_matches_target());
+
+    // 切到结束状态：旧稿保留但对不上新目标
+    db.set_scene_storyboard_target("s1", "end", "", &now()).await.unwrap();
+    let s = db.get_scene("s1").await.unwrap();
+    assert_eq!(s.storyboard_target(), StoryboardTarget::End);
+    assert!(!s.image_prompt_matches_target(), "旧的关键帧稿不能当结束状态稿用");
+
+    // 分镜图参考：同一镜只保留一张，手动参考图不受影响
+    db.create_image("i1", "s1", "qishu", "p", "end", "", "1920x1080", "low", &now())
+        .await
+        .unwrap();
+    db.select_image("i1", &now()).await.unwrap();
+    db.add_reference("manual", "s1", "style", "C:/style.png", "手动画风", &now())
+        .await
+        .unwrap();
+    db.set_storyboard_reference("r1", "s1", "scene", "C:/out1.png", "分镜画面结束状态", "end", "", &now())
+        .await
+        .unwrap();
+    db.set_storyboard_reference("r2", "s1", "scene", "C:/out2.png", "分镜画面结束状态", "end", "", &now())
+        .await
+        .unwrap();
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.len(), 2, "手动图 + 唯一一张分镜图：{refs:?}");
+    assert!(refs.iter().any(|r| r.id == "manual"));
+    let story = refs.iter().find(|r| r.id == "r2").expect("分镜图参考");
+    assert_eq!(story.storyboard_target, "end");
+    assert!(!refs.iter().any(|r| r.id == "r1"));
+
+    // 目标再变：选中与分镜图参考一起失效
+    assert!(db.reset_storyboard_links("s1", &now()).await.unwrap());
+    let imgs = db.list_images("s1").await.unwrap();
+    assert_eq!(imgs.iter().filter(|i| i.selected == 1).count(), 0);
+    let refs = db.list_references("s1").await.unwrap();
+    assert_eq!(refs.len(), 1, "只应留下手动参考图：{refs:?}");
+    assert_eq!(refs[0].id, "manual");
+}
+
+#[tokio::test]
 async fn deleting_scene_cascades_images() {
     let db = Db::open_in_memory().await.unwrap();
     db.create_project("p1", "项目", "16:9", &now()).await.unwrap();
     db.create_scene("s1", "p1", 1, 0, "镜一", "提示词", 5, &now()).await.unwrap();
-    db.create_image("i1", "s1", "qishu", "p", "1024x1024", "low", &now()).await.unwrap();
+    db.create_image("i1", "s1", "qishu", "p", "start", "", "1024x1024", "low", &now()).await.unwrap();
 
     db.delete_scene("s1").await.unwrap();
     assert!(db.list_images("s1").await.unwrap().is_empty());
@@ -240,16 +299,19 @@ async fn old_v2_database_is_upgraded_once() {
     }
 
     let db = Db::open(&path).await.unwrap();
-    assert_eq!(db.schema_version().await.unwrap(), 4);
+    assert_eq!(db.schema_version().await.unwrap(), 5);
     let scene = db.get_scene("s1").await.unwrap();
     assert_eq!(scene.prompt_zh, "老提示词");
     assert_eq!(scene.image_prompt, "");
     assert_eq!(scene.props_json, "[]");
+    // 老库没有目标瞬间：按旧语义当首帧
+    assert_eq!(scene.storyboard_target, "start");
+    assert_eq!(scene.storyboard_moment, "");
     drop(db);
 
     // 再开一次：ALTER TABLE 不能重跑，否则会报 duplicate column
     let db = Db::open(&path).await.unwrap();
-    assert_eq!(db.schema_version().await.unwrap(), 4);
+    assert_eq!(db.schema_version().await.unwrap(), 5);
     assert_eq!(db.list_scenes("p1").await.unwrap().len(), 1);
 }
 

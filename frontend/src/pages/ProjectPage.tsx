@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
@@ -8,16 +8,26 @@ import {
   type SceneCharacter,
   type SceneImage,
   type SceneReference,
+  type StoryboardTarget,
   type VideoCandidate,
 } from "../api";
 import DramaPage from "./DramaPage";
+import VideoFramePicker from "../components/VideoFramePicker";
+const PoseStudio = lazy(() => import("../components/PoseStudio"));
+const ReferenceCanvas = lazy(() => import("../components/ReferenceCanvas"));
 
 const ROLES: { value: string; label: string; hint: string }[] = [
   { value: "subject", label: "角色", hint: "角色标准像，提示词里用 <Subject N> 指代" },
   { value: "scene", label: "场景", hint: "环境参考图" },
   { value: "style", label: "画风", hint: "画风参考图" },
-  { value: "start_frame", label: "首帧", hint: "上一镜尾帧。只带首帧时约束第 0 帧；同时带角色/场景/画风参考图时第 0 帧改跟参考图走（2026-11-28 复测），只能尽力而为" },
+  { value: "start_frame", label: "首帧", hint: "起始画面。分镜首帧候选同时作为末尾Picture参考提交；旧版手工首帧仅走起始帧通道。" },
 ];
+
+const TARGET_LABEL: Record<StoryboardTarget, string> = {
+  start: "首帧",
+  end: "尾帧",
+  keyframe: "关键帧",
+};
 
 const STATUS_LABEL: Record<string, string> = {
   draft: "草稿",
@@ -302,19 +312,31 @@ function SceneDetail({
   onError: (e: string) => void;
   onNotice: (s: string) => void;
 }) {
+  const [tool, setTool] = useState<"pose" | "canvas" | null>(null);
   const [promptZh, setPromptZh] = useState(scene.prompt_zh);
   const [promptEn, setPromptEn] = useState(scene.prompt_en);
   const [duration, setDuration] = useState(scene.duration_secs);
   const [refs, setRefs] = useState<SceneReference[]>([]);
   const [candidates, setCandidates] = useState<VideoCandidate[]>([]);
   const [images, setImages] = useState<SceneImage[]>([]);
+  const [target, setTarget] = useState<StoryboardTarget>(scene.storyboard_target || "start");
+  const [moment, setMoment] = useState(scene.storyboard_moment ?? "");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setPromptZh(scene.prompt_zh);
     setPromptEn(scene.prompt_en);
     setDuration(scene.duration_secs);
-  }, [scene.id, scene.prompt_zh, scene.prompt_en, scene.duration_secs]);
+    setTarget(scene.storyboard_target || "start");
+    setMoment(scene.storyboard_moment ?? "");
+  }, [
+    scene.id,
+    scene.prompt_zh,
+    scene.prompt_en,
+    scene.duration_secs,
+    scene.storyboard_target,
+    scene.storyboard_moment,
+  ]);
 
   const loadRefs = useCallback(async () => {
     try {
@@ -438,14 +460,31 @@ function SceneDetail({
     }
   };
 
+  const selectedMoment = target === "keyframe" ? moment.trim() : null;
+  const promptIsStale =
+    Boolean(scene.image_prompt) &&
+    (scene.image_prompt_target !== target ||
+      (target === "keyframe" && (scene.image_prompt_moment ?? "") !== selectedMoment));
+
+  const saveStoryboardTarget = async () => {
+    if (target === "keyframe" && !selectedMoment) {
+      throw new Error("选择关键帧时，请填写具体时刻或画面节点。");
+    }
+    await api.setSceneStoryboardTarget(scene.id, target, selectedMoment);
+  };
+
   const generateImage = async () => {
     setBusy(true);
     onNotice("");
     try {
+      await saveStoryboardTarget();
+      if (promptIsStale) {
+        throw new Error("画面类型或关键帧时刻已改变，现有画面提示词已过期，请先点「AI 重新设计画面」。");
+      }
       const r = await api.generateSceneImage(scene.id);
       await loadImages();
       onNotice(
-        `已提交生图（${r.size} / ${r.quality}），栖枢大约 2–3 分钟出图。
+        `已提交${TARGET_LABEL[target]}生图（${r.size} / ${r.quality}），栖枢大约 2–3 分钟出图。
 ` +
           `实际提交的提示词：
 ${r.prompt_sent}`,
@@ -457,14 +496,39 @@ ${r.prompt_sent}`,
     }
   };
 
-  // 旧仓库「AI 重新设计」：按静止首帧规则重写画面提示词，写回分镜
+  // 上传本地图片：后端校验格式并拷进项目资产目录，回来就是一张 completed 候选
+  const uploadImage = async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp"] }],
+    });
+    if (typeof picked !== "string") return;
+    setBusy(true);
+    onNotice("");
+    try {
+      await saveStoryboardTarget();
+      await api.importSceneImage(scene.id, picked);
+      await loadImages();
+      await onChanged();
+      onNotice(`已上传为${TARGET_LABEL[target]}候选。看一眼再决定「选它」或「分镜图用于视频」。`);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const redesignImagePrompt = async () => {
     setBusy(true);
     onNotice("");
     try {
-      const p = await api.redesignSceneImagePrompt(scene.id);
+      if (target === "keyframe" && !selectedMoment) {
+        throw new Error("选择关键帧时，请填写具体时刻或画面节点。");
+      }
+      const p = await api.redesignSceneImagePrompt(scene.id, target, selectedMoment);
       await onChanged();
-      onNotice(`画面提示词已重新设计，点「生成画面」用它出图：\n${p}`);
+      onNotice(`${TARGET_LABEL[target]}画面提示词已重新设计，点「生成画面」用它出图：\n${p}`);
     } catch (e) {
       onError(String(e));
     } finally {
@@ -485,7 +549,11 @@ ${r.prompt_sent}`,
     try {
       await api.useSceneImageAsReference(id);
       await loadRefs();
-      onNotice("已把这张画面加成分镜图关键帧参考（视频里编号排最后）。");
+      const image = images.find((item) => item.id === id);
+      const label = image ? TARGET_LABEL[image.target] : "分镜画面";
+      onNotice(image?.target === "start"
+        ? "已将这张首帧设为视频起始画面，同时作为末尾 Picture 参考提交。"
+        : `已把这张${label}加成视频参考（编号排最后；尾帧是结束状态指导，不硬锁最后一帧）。`);
     } catch (e) {
       onError(String(e));
     }
@@ -521,6 +589,27 @@ ${r.prompt_sent}`,
 
   return (
     <div className="space-y-4 p-5">
+      {tool && <div className="fixed inset-0 z-50 overflow-auto bg-black/80 p-4">
+        <Suspense fallback={<div>正在加载编辑器…</div>}>
+          {tool === "pose" ? <PoseStudio onClose={() => setTool(null)} onExport={async blob => {
+            await saveStoryboardTarget();
+            await api.importSceneImageBytes(scene.id, blob);
+            await loadImages();
+            onNotice("3D画面已保存为候选；请关闭编辑器预览，再决定是否用于视频。");
+          }} /> : <ReferenceCanvas onClose={() => setTool(null)} onExport={async (blob, kind) => {
+            if (kind === "mask") {
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a"); a.href = url; a.download = "mask.png"; a.click();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+              return;
+            }
+            await saveStoryboardTarget();
+            await api.importSceneImageBytes(scene.id, blob);
+            await loadImages();
+            onNotice("画布合成图已保存为候选；蒙版可单独导出，尚未接入AI局部重绘。");
+          }} />}
+        </Suspense>
+      </div>}
       <div className="flex items-center gap-3">
         <h2 className="text-base font-semibold text-slate-100">{scene.title || "未命名分镜"}</h2>
         <span className="rounded bg-ink-600 px-2 py-0.5 text-xs text-slate-400">
@@ -551,7 +640,7 @@ ${r.prompt_sent}`,
             留空则用中文提示词。写了「参考图2」「图 2」这类会自动转成 &lt;Picture 2&gt;。
           </p>
         </div>
-        <div className="flex items-end gap-3">
+        <div className="flex flex-wrap items-end gap-3">
           <div className="w-28">
             <label className="label">时长（秒）</label>
             <input
@@ -563,6 +652,25 @@ ${r.prompt_sent}`,
               onChange={(e) => setDuration(Number(e.target.value))}
             />
           </div>
+          <div className="w-28">
+            <label className="label">画面类型</label>
+            <select className="field" value={target} onChange={(e) => setTarget(e.target.value as StoryboardTarget)}>
+              <option value="start">首帧</option>
+              <option value="end">尾帧</option>
+              <option value="keyframe">关键帧</option>
+            </select>
+          </div>
+          {target === "keyframe" && (
+            <div className="min-w-48 flex-1">
+              <label className="label">关键帧时刻 / 画面节点</label>
+              <input
+                className="field"
+                value={moment}
+                placeholder="例如：第 3 秒，角色转身时"
+                onChange={(e) => setMoment(e.target.value)}
+              />
+            </div>
+          )}
           <button className="btn" disabled={busy} onClick={() => void save()}>
             保存
           </button>
@@ -572,13 +680,18 @@ ${r.prompt_sent}`,
           <button className="btn" disabled={busy} onClick={() => void generateImage()}>
             {images.length > 0 ? "重新生成画面" : "生成画面"}
           </button>
+          <button className="btn" disabled={busy} onClick={() => void uploadImage()}>
+            上传画面
+          </button>
+          <button className="btn" onClick={() => setTool("pose")}>3D摆姿 / 相机</button>
+          <button className="btn" onClick={() => setTool("canvas")}>参考图画布 / 蒙版</button>
           <button className="btn btn-primary" disabled={busy} onClick={() => void generate()}>
             生成视频
           </button>
         </div>
         <p className="text-xs text-slate-500">
           栖枢时长只收 4–15 的整数（2K 只收 5/10/15）；提示词优化器已关掉，英文执行稿会一字不差送上去。
-          生图优先用画面提示词（「AI 重新设计画面」按旧仓库静止首帧规则写），模型 rsclaw-image-v3 纯文生图，全高清尺寸。
+          生图优先用与所选画面类型匹配的画面提示词；切换类型或关键帧时刻后须先重新设计，模型 rsclaw-image-v3 纯文生图，全高清尺寸。
         </p>
       </div>
 
@@ -640,12 +753,12 @@ ${r.prompt_sent}`,
         <div className="mb-2 flex items-center">
           <span className="text-sm font-medium text-slate-200">分镜画面</span>
           <span className="ml-2 text-xs text-slate-500">
-            栖枢文生图出的静止首帧；「分镜图用于视频」后作为关键帧参考喂给视频
+            栖枢文生图或本地上传的首帧、尾帧或关键帧；「分镜图用于视频」会按候选画面类型使用
           </span>
         </div>
         {images.length === 0 ? (
           <div className="text-xs text-slate-500">
-            等待生成画面。可先点「AI 重新设计画面」，再点「生成画面」。
+            等待生成画面。可先点「AI 重新设计画面」，再点「生成画面」；也可以直接「上传画面」。
           </div>
         ) : (
           <ul className="space-y-2">
@@ -680,6 +793,13 @@ ${r.prompt_sent}`,
                     >
                       {im.status}
                     </span>
+                    <span className="rounded bg-ink-700 px-1.5 py-0.5 text-slate-300">
+                      {TARGET_LABEL[im.target] ?? im.target}
+                      {im.target === "keyframe" && im.moment ? ` · ${im.moment}` : ""}
+                    </span>
+                    {im.provider === "import" && (
+                      <span className="rounded bg-sky-950 px-1.5 py-0.5 text-sky-300">本地上传</span>
+                    )}
                     {im.selected === 1 && (
                       <span className="rounded bg-accent-soft px-1.5 py-0.5 text-accent">
                         已选定
@@ -687,7 +807,9 @@ ${r.prompt_sent}`,
                     )}
                   </div>
                   <div className="mt-1">
-                    {im.size ?? "—"} · {im.quality ?? "—"}
+                    {im.provider === "import"
+                      ? "本地图片"
+                      : `${im.size ?? "—"} · ${im.quality ?? "—"}`}
                     {im.width ? ` · ${im.width}×${im.height}` : ""}
                   </div>
                   {im.prompt_sent && (
@@ -744,14 +866,12 @@ ${r.prompt_sent}`,
           <ul className="space-y-2">
             {candidates.map((c) => (
               <li key={c.id} className="flex items-start gap-3 rounded border border-ink-600 p-2">
-                <div className="w-28 shrink-0">
+                <div className="w-96 max-w-[60%] shrink-0">
                   {c.file_path ? (
-                    <video
-                      src={fileSrc(c.file_path)}
-                      className="w-full rounded bg-black"
-                      controls
-                      preload="metadata"
-                    />
+                    <VideoFramePicker candidate={c} onError={onError} onSaved={async () => {
+                      await loadImages();
+                      onNotice("已保存原分辨率PNG画面候选，请预览后决定是否用于视频。");
+                    }} />
                   ) : (
                     <div className="flex h-16 items-center justify-center rounded bg-ink-700 text-[10px] text-slate-500">
                       {c.status === "failed" ? "失败" : "生成中…"}

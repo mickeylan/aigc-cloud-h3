@@ -13,7 +13,7 @@
 use chat_client::{ChatClient, ChatRequest};
 use manju_core::h3::{self, H3Scene};
 use manju_core::script::{self as ms, PlanEpisode, PlanInput, ProfileResult, ScriptError};
-use schema::models::{Character, SceneDraft};
+use schema::models::{Character, SceneDraft, SceneImage, StoryboardTarget};
 
 use crate::state::AppState;
 use crate::utils::{new_id, now_iso};
@@ -636,15 +636,178 @@ pub async fn sync_location(state: &AppState, location_id: &str) -> Result<Vec<St
 
 // ---------------- 分镜关键帧（纯文生图） ----------------
 
+/// 上传图片的体积上限。超了当场拒绝：拖到提交视频时才失败要等好几分钟。
+const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// 把用户本地图片导入成一张分镜画面候选（`provider = "import"`）。
+///
+/// 与生图候选同构：只在 `scene_images` 里多一条 `completed` 记录，
+/// 选定和「分镜图用于视频」仍走既有接口——这里不自动选定、不自动挂参考图、不提交视频。
+///
+/// 格式按**内容**嗅探（PNG / JPEG / WebP），落盘用嗅探出的扩展名：
+/// 扩展名决定将来 `data_uri` 的 MIME，抄用户文件名会标错类型。
+/// 源文件只读；拷贝到 `projects/<project_id>/images/<uuid>.<ext>`，不覆盖任何已有文件。
+pub async fn import_scene_image(
+    state: &AppState,
+    scene_id: &str,
+    source_path: &str,
+) -> Result<SceneImage, String> {
+    let source = std::path::Path::new(source_path);
+    if !source.is_file() {
+        return Err(format!("文件不存在：{source_path}"));
+    }
+    let bytes = std::fs::read(source).map_err(|e| format!("读不到文件 {source_path}：{e}"))?;
+    import_scene_image_bytes(state, scene_id, &bytes).await
+}
+
+/// 接收本地画布/3D渲染的导出图片；仍由用户预览后手动选定和用于视频。
+pub async fn import_scene_image_bytes(state: &AppState, scene_id: &str, bytes: &[u8]) -> Result<SceneImage, String> {
+    let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
+    let project = state.db.get_project(&scene.project_id).await.map_err(|e| e.to_string())?;
+    if bytes.is_empty() { return Err("图片是空的".into()); }
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(format!(
+            "图片超过 {} MB，先压缩再传",
+            MAX_IMPORT_BYTES / (1024 * 1024)
+        ));
+    }
+    let sniffed = manju_core::image::sniff(&bytes)?;
+
+    let dir = state.data_dir.join("projects").join(&project.id).join("images");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败 {}：{e}", dir.display()))?;
+    let id = new_id();
+    let dest = dir.join(format!("{id}.{}", sniffed.ext));
+    // 先写临时名再 rename：写一半失败不会留下半张图，也不会碰到已有文件
+    let tmp = dir.join(format!("{id}.{}.part", sniffed.ext));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入失败 {}：{e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("落盘失败 {}：{e}", dest.display()));
+    }
+
+    match state
+        .db
+        .import_image(
+            &id,
+            scene_id,
+            "import",
+            &dest.to_string_lossy(),
+            &scene.storyboard_target,
+            &scene.storyboard_moment,
+            sniffed.width,
+            sniffed.height,
+            &now_iso(),
+        )
+        .await
+    {
+        Ok(row) => Ok(row),
+        Err(e) => {
+            // 写库失败就把副本删掉，别留孤儿文件
+            let _ = std::fs::remove_file(&dest);
+            Err(e.to_string())
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct VideoFrameInfo {
+    pub duration_secs: f64,
+    pub fps: Option<f64>,
+}
+
+fn parse_rate(value: &str) -> Option<f64> {
+    let (n, d) = value.split_once('/')?;
+    let rate = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+fn probe_frame_info(path: &std::path::Path) -> Result<VideoFrameInfo, String> {
+    let output = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate,r_frame_rate:format=duration", "-of", "json"])
+        .arg(path).output().map_err(|_| "找不到 ffprobe，请确认已安装 ffmpeg 并在 PATH 中".to_string())?;
+    if !output.status.success() {
+        return Err(format!("ffprobe 读取视频失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("ffprobe 输出无法解析：{e}"))?;
+    let duration_secs = value["format"]["duration"].as_str().and_then(|v| v.parse().ok())
+        .filter(|v: &f64| v.is_finite() && *v > 0.0).ok_or("视频没有有效时长")?;
+    let stream = value["streams"].as_array().and_then(|v| v.first()).ok_or("视频没有画面流")?;
+    let fps = stream["avg_frame_rate"].as_str().and_then(parse_rate)
+        .or_else(|| stream["r_frame_rate"].as_str().and_then(parse_rate));
+    Ok(VideoFrameInfo { duration_secs, fps })
+}
+
+fn completed_candidate_path(candidate: &schema::models::VideoCandidate) -> Result<&std::path::Path, String> {
+    if candidate.status != "completed" { return Err("只有已完成的视频候选可以抽帧".into()); }
+    let path = std::path::Path::new(candidate.file_path.as_deref().ok_or("视频候选没有本地文件")?);
+    if !path.is_file() { return Err(format!("视频文件不存在：{}", path.display())); }
+    Ok(path)
+}
+
+pub async fn video_frame_info(state: &AppState, candidate_id: &str) -> Result<VideoFrameInfo, String> {
+    let candidate = state.db.get_candidate(candidate_id).await.map_err(|e| e.to_string())?;
+    probe_frame_info(completed_candidate_path(&candidate)?)
+}
+
+/// 抽取原始分辨率 PNG，落成未选定、未用于视频的画面候选。
+pub async fn extract_video_frame(
+    state: &AppState, candidate_id: &str, time_secs: f64, target: &str, moment: &str,
+) -> Result<SceneImage, String> {
+    if !time_secs.is_finite() || time_secs < 0.0 { return Err("抽帧时间必须是非负有限数字".into()); }
+    let target = StoryboardTarget::parse(target).ok_or("未知分镜画面用途")?;
+    let moment = target.normalize_moment(moment)?;
+    let candidate = state.db.get_candidate(candidate_id).await.map_err(|e| e.to_string())?;
+    let source = completed_candidate_path(&candidate)?;
+    let info = probe_frame_info(source)?;
+    if time_secs > info.duration_secs { return Err(format!("抽帧时间 {:.3}s 超过视频时长 {:.3}s", time_secs, info.duration_secs)); }
+    let scene = state.db.get_scene(&candidate.scene_id).await.map_err(|e| e.to_string())?;
+    let project = state.db.get_project(&scene.project_id).await.map_err(|e| e.to_string())?;
+    let dir = state.data_dir.join("projects").join(&project.id).join("images");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败 {}：{e}", dir.display()))?;
+    let id = new_id();
+    let dest = dir.join(format!("{id}.png"));
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-ss", &format!("{time_secs:.9}"), "-i"]).arg(source)
+        .args(["-frames:v", "1", "-c:v", "png"]).arg(&dest).output()
+        .map_err(|_| "找不到 ffmpeg，请确认已安装并在 PATH 中".to_string())?;
+    if !output.status.success() || !dest.is_file() {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("ffmpeg 抽帧失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let bytes = std::fs::read(&dest).map_err(|e| format!("读取抽帧结果失败：{e}"))?;
+    let sniffed = match manju_core::image::sniff(&bytes) {
+        Ok(v) if v.ext == "png" => v,
+        Ok(_) => { let _ = std::fs::remove_file(&dest); return Err("ffmpeg 抽帧结果不是 PNG".into()); }
+        Err(e) => { let _ = std::fs::remove_file(&dest); return Err(e); }
+    };
+    match state.db.import_image(&id, &candidate.scene_id, "video_frame", &dest.to_string_lossy(), target.as_str(), &moment, sniffed.width, sniffed.height, &now_iso()).await {
+        Ok(row) => Ok(row),
+        Err(e) => { let _ = std::fs::remove_file(&dest); Err(e.to_string()) }
+    }
+}
+
 /// AI 重新设计分镜画面提示词（旧仓库 `redesignQwenSceneImagePrompt`，无参考图分支），写回 `scenes.image_prompt`。
 ///
 /// 静止首帧规则拒绝时带着原因重写一次，两次都不合格报错（旧仓库同）。
 pub async fn redesign_scene_image_prompt(state: &AppState, scene_id: &str) -> Result<String, String> {
+    let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
+    redesign_scene_image_prompt_for_target(state, scene_id, &scene.storyboard_target, &scene.storyboard_moment).await
+}
+
+/// 按指定目标瞬间重新设计画面提示词。目标参数在任何模型调用前严格校验。
+pub async fn redesign_scene_image_prompt_for_target(
+    state: &AppState,
+    scene_id: &str,
+    target: &str,
+    moment: &str,
+) -> Result<String, String> {
+    let target = StoryboardTarget::parse(target).ok_or_else(|| "无效的分镜目标，只能是 start、keyframe 或 end".to_string())?;
+    let moment = target.normalize_moment(moment)?;
+    let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
     let settings = state.settings_snapshot().await;
     if settings.text_api_key.trim().is_empty() {
         return Err("还没填文本模型 API Key：AI 设计画面提示词要用它".into());
     }
-    let scene = state.db.get_scene(scene_id).await.map_err(|e| e.to_string())?;
     let project = state.db.get_project(&scene.project_id).await.map_err(|e| e.to_string())?;
     let plan = state.db.get_plan(&scene.project_id).await.map_err(|e| e.to_string())?;
     let genre = plan
@@ -691,16 +854,19 @@ pub async fn redesign_scene_image_prompt(state: &AppState, scene_id: &str) -> Re
         aspect_ratio: &project.aspect_ratio,
         assets: &assets,
     };
-    let user = manju_core::keyframe::user_prompt(&input);
+    let (system, user) = manju_core::keyframe::target_prompts(&input, target.as_str(), &moment)?;
     let client = text_client(&settings)?;
-    let system = manju_core::keyframe::system_prompt();
     let mut attempt_user = user.clone();
     let mut last = String::new();
     for _ in 0..2 {
-        let raw = ask(&client, &settings.text_model, "画面提示词设计", system, attempt_user).await?;
+        let raw = ask(&client, &settings.text_model, "画面提示词设计", &system, attempt_user).await?;
         match manju_core::keyframe::finish(&raw) {
             Ok(prompt) => {
-                state.db.update_scene_image_prompt(scene_id, &prompt, &now_iso()).await.map_err(|e| e.to_string())?;
+                state
+                    .db
+                    .update_scene_image_prompt(scene_id, &prompt, target.as_str(), &moment, &now_iso())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 return Ok(prompt);
             }
             Err(issue) => {

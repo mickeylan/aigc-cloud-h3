@@ -95,6 +95,8 @@ pub fn run() {
             commands::list_candidates,
             commands::select_candidate,
             commands::cancel_candidate,
+            commands::video_frame_info,
+            commands::extract_video_frame,
             commands::list_tasks,
             commands::merge_project,
             commands::reveal_path,
@@ -103,6 +105,8 @@ pub fn run() {
             commands::select_scene_image,
             commands::cancel_scene_image,
             commands::use_scene_image_as_reference,
+            commands::import_scene_image,
+            commands::import_scene_image_bytes,
             commands::get_drama,
             commands::generate_plan,
             commands::save_plan_json,
@@ -124,6 +128,7 @@ pub fn run() {
             commands::select_location_image,
             commands::cancel_location_image,
             commands::redesign_scene_image_prompt,
+            commands::set_scene_storyboard_target,
         ])
         .run(tauri::generate_context!())
         .expect("启动漫剧客户端失败");
